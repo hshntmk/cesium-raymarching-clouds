@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CesiumJS レイマーチング雲</title>
+  <script src="https://cdn.jsdelivr.net/npm/cesium@1.148.0/Build/Cesium/Cesium.js"></script>
+  <link href="https://cdn.jsdelivr.net/npm/cesium@1.148.0/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+  <style>
+    html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
+    #panel {
+      position: absolute; left: 12px; top: 12px; z-index: 10;
+      width: 230px; padding: 12px 14px; border-radius: 8px;
+      background: oklch(0.98 0.01 80 / 0.92); color: oklch(0.3 0.01 60);
+      border: 1px solid oklch(0.88 0.02 70);
+      font: 13px/1.4 system-ui, "Hiragino Sans", sans-serif;
+      accent-color: oklch(0.62 0.13 45);
+    }
+    #panel label { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin-top: 8px; }
+    #panel label:first-of-type { margin-top: 0; }
+    #panel input[type=range] { grid-column: 1 / 3; width: 100%; margin: 0; }
+    #panel output { font-variant-numeric: tabular-nums; color: oklch(0.5 0.01 60); }
+    #panel select { grid-column: 1 / 3; }
+    #panel label.check { align-items: center; }
+    #panel label.check input { margin: 0; }
+    #status { margin-top: 10px; font-size: 12px; color: oklch(0.5 0.01 60); }
+  </style>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+<div id="panel">
+  <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
+    <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
+  <label title="雲の下端の高さ（楕円体高）">雲底 <output id="bottomOut"></output>
+    <input id="bottom" type="range" min="200" max="6000" step="50" value="1500" /></label>
+  <label title="雲の層の厚さ">厚さ <output id="thicknessOut"></output>
+    <input id="thickness" type="range" min="300" max="6000" step="50" value="1800" /></label>
+  <label title="雲の濃さ。上げるほど光を通しにくくなる">濃さ <output id="densityOut"></output>
+    <input id="density" type="range" min="0.1" max="3" step="0.05" value="1" /></label>
+  <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）">風 <output id="windOut"></output>
+    <input id="wind" type="range" min="0" max="300" step="5" value="60" /></label>
+  <label title="日本時間。夕方にすると雲が色づく">時刻 <output id="hourOut"></output>
+    <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
+  <label title="雲を描く解像度とサンプル数。重いときは下げる">品質
+    <select id="quality">
+      <option value="low">低（1/4 解像度）</option>
+      <option value="mid" selected>中（1/2 解像度）</option>
+      <option value="high">高（等倍）</option>
+    </select></label>
+  <label class="check" title="前のフレームの結果を重ねて、ざらつきを減らす（TAA）">ざらつきを抑える
+    <input id="taa" type="checkbox" checked /></label>
+  <div id="status">雲のノイズを作っています…</div>
+</div>
+<script>
+// ===== 設定 =====
+// Cesium ion のトークン。空のままでもビルドに入っている既定トークンで動く（開発用）。
+const ION_TOKEN = "";
+if (ION_TOKEN) Cesium.Ion.defaultAccessToken = ION_TOKEN;
+
+// 雲を置く基準点（富士山）。雲はこの点を中心にした球殻として計算する。
+const ORIGIN = { lon: 138.7274, lat: 35.3606 };
+
+const viewer = new Cesium.Viewer("cesiumContainer", {
+  terrain: Cesium.Terrain.fromWorldTerrain(),
+  animation: false,
+  timeline: false,
+  geocoder: false,
+  baseLayerPicker: false,
+  sceneModePicker: false,
+  navigationHelpButton: false,
+  homeButton: false,
+});
+const scene = viewer.scene;
+scene.globe.enableLighting = true;
+scene.globe.depthTestAgainstTerrain = true;
+viewer.clock.shouldAnimate = false;
+
+viewer.camera.setView({
+  destination: Cesium.Cartesian3.fromDegrees(138.93, 35.27, 4300),
+  orientation: {
+    heading: Cesium.Math.toRadians(-70),
+    pitch: Cesium.Math.toRadians(-4),
+    roll: 0,
+  },
+});
+
+// ===== 3D ノイズテクスチャ（Perlin-Worley）を JS で作る =====
+// 64^3 のボクセルを 64 枚のスライスとして横一列（4096x64）に並べる。
+// 一列にしておくと、Cesium がテクスチャを上下反転して読み込んでも
+// すべてのスライスが同じように反転するだけなので、z 方向のつながりが崩れない。
+const N = 64;
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function makeWorley(cells, rand) {
+  const pts = new Float32Array(cells * cells * cells * 3);
+  for (let i = 0; i < pts.length; i++) pts[i] = rand();
+  return function (x, y, z) {
+    const fx = x * cells, fy = y * cells, fz = z * cells;
+    const ix = Math.floor(fx), iy = Math.floor(fy), iz = Math.floor(fz);
+    let minD = 1e9;
+    for (let dz = -1; dz <= 1; dz++) {
+      const cz = iz + dz, wz = (cz + cells) % cells;
+      for (let dy = -1; dy <= 1; dy++) {
+        const cy = iy + dy, wy = (cy + cells) % cells;
+        for (let dx = -1; dx <= 1; dx++) {
+          const cx = ix + dx, wx = (cx + cells) % cells;
+          const i = ((wz * cells + wy) * cells + wx) * 3;
+          const px = cx + pts[i] - fx, py = cy + pts[i + 1] - fy, pz = cz + pts[i + 2] - fz;
+          const d = px * px + py * py + pz * pz;
+          if (d < minD) minD = d;
+        }
+      }
+    }
+    return 1 - Math.min(Math.sqrt(minD), 1);
+  };
+}
+
+function makePerlin(rand) {
+  const perm = new Uint8Array(512);
+  const p = Array.from({ length: 256 }, (_, i) => i);
+  for (let i = 255; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
+  for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
+  const G = [[1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],[1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],[0,1,1],[0,-1,1],[0,1,-1],[0,-1,-1]];
+  const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  // period: 周期（格子数）。値は [0,1) の座標に対して周期的になる。
+  return function (x, y, z, period) {
+    x *= period; y *= period; z *= period;
+    const X = Math.floor(x), Y = Math.floor(y), Z = Math.floor(z);
+    const xf = x - X, yf = y - Y, zf = z - Z;
+    const g = (i, j, k, dx, dy, dz) => {
+      const h = perm[perm[perm[i % period] + (j % period)] + (k % period)] % 12;
+      const v = G[h];
+      return v[0] * dx + v[1] * dy + v[2] * dz;
+    };
+    const u = fade(xf), v = fade(yf), w = fade(zf);
+    const X1 = X + 1, Y1 = Y + 1, Z1 = Z + 1;
+    return lerp(
+      lerp(lerp(g(X, Y, Z, xf, yf, zf), g(X1, Y, Z, xf - 1, yf, zf), u),
+           lerp(g(X, Y1, Z, xf, yf - 1, zf), g(X1, Y1, Z, xf - 1, yf - 1, zf), u), v),
+      lerp(lerp(g(X, Y, Z1, xf, yf, zf - 1), g(X1, Y, Z1, xf - 1, yf, zf - 1), u),
+           lerp(g(X, Y1, Z1, xf, yf - 1, zf - 1), g(X1, Y1, Z1, xf - 1, yf - 1, zf - 1), u), v),
+      w);
+  };
+}
+
+function buildNoiseCanvas() {
+  const rand = mulberry32(20261202);
+  const perlin = makePerlin(rand);
+  const w4 = makeWorley(4, rand), w8 = makeWorley(8, rand), w16 = makeWorley(16, rand);
+  const w6 = makeWorley(6, rand), w12 = makeWorley(12, rand), w24 = makeWorley(24, rand), w48 = makeWorley(48, rand);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = N * N;
+  canvas.height = N;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(N * N, N);
+  const d = img.data;
+  const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
+  for (let z = 0; z < N; z++) {
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        const u = (x + 0.5) / N, v = (y + 0.5) / N, w = (z + 0.5) / N;
+        // Perlin fbm（[0,1] に寄せる）
+        let pf = perlin(u, v, w, 4) + 0.5 * perlin(u, v, w, 8) + 0.25 * perlin(u, v, w, 16);
+        pf = clamp01(pf / 1.75 * 1.4 + 0.5);
+        // Worley fbm
+        const wf = w4(u, v, w) * 0.625 + w8(u, v, w) * 0.25 + w16(u, v, w) * 0.125;
+        // Perlin-Worley: 粒状の Perlin をモコモコした Worley で持ち上げる
+        const pw = clamp01(wf + pf * (1 - wf) - 0.35) / 0.65;
+        const g = w6(u, v, w) * 0.625 + w12(u, v, w) * 0.25 + w24(u, v, w) * 0.125;
+        const b = w12(u, v, w) * 0.625 + w24(u, v, w) * 0.25 + w48(u, v, w) * 0.125;
+        const i = (y * N * N + z * N + x) * 4;
+        d[i] = pw * 255; d[i + 1] = g * 255; d[i + 2] = b * 255; d[i + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+// ===== ブルーノイズ（64x64）を void-and-cluster 法で作る =====
+// Ulichney, "The void-and-cluster method for dither array generation" (1993)
+// 点を「いちばん空いている場所」から順に置いていき、置いた順番をそのまま値にする。
+// 上下左右がつながる（トーラス状）ように作るので、画面に敷き詰めても継ぎ目が出ない。
+const BLUE_NOISE_SIZE = 64;
+
+function buildBlueNoiseCanvas(size = BLUE_NOISE_SIZE, sigma = 1.5) {
+  const n = size * size;
+  const rand = mulberry32(7);
+
+  // 各点がまわりに及ぼす「混み具合」のガウス核（トーラス上の距離）
+  const kernel = new Float32Array(n);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = Math.min(x, size - x), dy = Math.min(y, size - y);
+      kernel[y * size + x] = Math.exp(-(dx * dx + dy * dy) / (2 * sigma * sigma));
+    }
+  }
+
+  const bits = new Uint8Array(n);
+  const energy = new Float32Array(n);
+  const splat = (idx, sign) => {
+    const px = idx % size, py = (idx / size) | 0;
+    for (let y = 0; y < size; y++) {
+      const krow = ((y - py + size) % size) * size;
+      const row = y * size;
+      for (let x = 0; x < size; x++) {
+        energy[row + x] += sign * kernel[krow + ((x - px + size) % size)];
+      }
+    }
+  };
+  // 置いてある点のうち、いちばん混んでいる点
+  const tightestCluster = () => {
+    let best = -1, value = -Infinity;
+    for (let i = 0; i < n; i++) if (bits[i] && energy[i] > value) { value = energy[i]; best = i; }
+    return best;
+  };
+  // 空いている場所のうち、いちばん空いている場所
+  const largestVoid = () => {
+    let best = -1, value = Infinity;
+    for (let i = 0; i < n; i++) if (!bits[i] && energy[i] < value) { value = energy[i]; best = i; }
+    return best;
+  };
+
+  // 1. 10% の点をランダムに置き、混んでいる点を空いている場所へ動かすのを落ち着くまで繰り返す
+  const initial = Math.floor(n * 0.1);
+  for (let placed = 0; placed < initial; ) {
+    const i = Math.floor(rand() * n);
+    if (!bits[i]) { bits[i] = 1; splat(i, 1); placed++; }
+  }
+  for (let iter = 0; iter < n; iter++) {
+    const c = tightestCluster();
+    bits[c] = 0; splat(c, -1);
+    const v = largestVoid();
+    bits[v] = 1; splat(v, 1);
+    if (v === c) break;
+  }
+  const protoBits = bits.slice();
+  const protoEnergy = energy.slice();
+
+  // 2. 最初の点には、混んでいる順に抜きながら小さい順位を付ける
+  const rank = new Uint16Array(n);
+  for (let r = initial - 1; r >= 0; r--) {
+    const c = tightestCluster();
+    bits[c] = 0; splat(c, -1);
+    rank[c] = r;
+  }
+
+  // 3. 残りの場所は、空いている順に埋めながら大きい順位を付ける
+  bits.set(protoBits);
+  energy.set(protoEnergy);
+  for (let r = initial; r < n; r++) {
+    const v = largestVoid();
+    bits[v] = 1; splat(v, 1);
+    rank[v] = r;
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(size, size);
+  for (let i = 0; i < n; i++) {
+    const v = Math.floor((rank[i] * 256) / n);
+    img.data[i * 4] = v;
+    img.data[i * 4 + 1] = v;
+    img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+// ===== シェーダー =====
+// 雲と TAA の両方で使う部分（カメラ、球殻との交差、深度）
+const COMMON_GLSL = /* glsl */ `
+uniform sampler2D depthTexture;
+uniform vec3 camPos;        // カメラ位置（基準点の ENU 座標系, m）
+uniform float camAlt;       // 基準球からのカメラ高度（倍精度で計算した値）
+uniform float radius;       // 基準球の半径
+uniform vec3 camForward;
+uniform vec3 camRight;
+uniform vec3 camUp;
+uniform vec2 tanHalfFov;
+uniform float cloudBottom;
+uniform float cloudTop;
+in vec2 v_textureCoordinates;
+
+const float MAX_MARCH = 90000.0;
+
+vec3 rayDir(vec2 uv) {
+  vec2 ndc = uv * 2.0 - 1.0;
+  return normalize(camForward + ndc.x * tanHalfFov.x * camRight + ndc.y * tanHalfFov.y * camUp);
+}
+
+// 半径 R+h の球との交点。c = |o|^2 - r^2 は呼び出し側で桁落ちしないように渡す
+bool sphereHit(float b, float c, out float t0, out float t1) {
+  float disc = b * b - c;
+  if (disc < 0.0) return false;
+  float s = sqrt(disc);
+  float q = -b - (b >= 0.0 ? s : -s);
+  float ta = q;
+  float tb = abs(q) > 1e-6 ? c / q : 0.0;
+  t0 = min(ta, tb);
+  t1 = max(ta, tb);
+  return true;
+}
+
+float sceneDistance(vec2 uv, vec3 dir) {
+  float raw = texture(depthTexture, uv).r;
+  if (raw >= 1.0) return 1e12;  // 空
+#ifdef LOG_DEPTH
+  float zDist = exp2(raw * czm_log2FarDepthFromNearPlusOne) - 1.0 + czm_currentFrustum.x;
+#else
+  vec4 ec = czm_windowToEyeCoordinates(gl_FragCoord.xy, raw);
+  float zDist = -ec.z / ec.w;
+#endif
+  return zDist / max(dot(dir, camForward), 1e-4);
+}
+
+// 視線が雲の層を通る区間 [tStart, tEnd]。地形や建物で手前に打ち切る
+bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
+  vec3 o = camPos + vec3(0.0, 0.0, radius);
+  float b = dot(o, dir);
+  float cB = (camAlt - cloudBottom) * (2.0 * radius + camAlt + cloudBottom);
+  float cT = (camAlt - cloudTop) * (2.0 * radius + camAlt + cloudTop);
+  float b0, b1, t0, t1;
+  bool hitB = sphereHit(b, cB, b0, b1);
+  bool hitT = sphereHit(b, cT, t0, t1);
+  if (camAlt < cloudBottom) {
+    tStart = b1; tEnd = t1;
+  } else if (camAlt > cloudTop) {
+    if (!hitT || t1 < 0.0) return false;
+    tStart = max(t0, 0.0);
+    tEnd = (hitB && b0 > 0.0) ? b0 : t1;
+  } else {
+    tStart = 0.0;
+    tEnd = (hitB && b0 > 0.0) ? b0 : t1;
+  }
+  tEnd = min(tEnd, sceneDistance(uv, dir));
+  tEnd = min(tEnd, tStart + MAX_MARCH);
+  return tEnd > tStart;
+}
+`;
+
+function cloudShader(steps, lightSteps) {
+  return /* glsl */ `
+#define STEPS ${steps}
+#define LIGHT_STEPS ${lightSteps}
+${COMMON_GLSL}
+uniform sampler2D noiseTex;
+uniform mat3 worldToEnu;
+uniform float coverage;
+uniform float densityScale;
+uniform vec3 windOffset;
+uniform vec2 subpixelJitter;  // フレームごとのサブピクセルのずれ（uv 単位）
+uniform float frameJitter;    // フレームごとのサンプル位置のずれ [0,1)
+uniform sampler2D blueNoiseTex;
+
+const float BLUE_NOISE_SIZE = 64.0;
+
+const float NOISE_N = 64.0;
+const float PI = 3.14159265;
+
+float remap(float v, float l0, float h0, float l1, float h1) {
+  return l1 + (clamp(v, l0, h0) - l0) / (h0 - l0) * (h1 - l1);
+}
+
+// 横一列に並べた 64 枚のスライスから 3D ノイズを三線形補間で読む
+vec3 noise3(vec3 p) {
+  p = fract(p);
+  float z = p.z * NOISE_N - 0.5;
+  float z0 = floor(z);
+  float f = z - z0;
+  float s0 = mod(z0 + NOISE_N, NOISE_N);
+  float s1 = mod(z0 + 1.0, NOISE_N);
+  vec2 xy = clamp(p.xy * NOISE_N, 0.5, NOISE_N - 0.5);
+  vec2 uv0 = vec2((s0 * NOISE_N + xy.x) / (NOISE_N * NOISE_N), xy.y / NOISE_N);
+  vec2 uv1 = vec2((s1 * NOISE_N + xy.x) / (NOISE_N * NOISE_N), xy.y / NOISE_N);
+  return mix(texture(noiseTex, uv0).rgb, texture(noiseTex, uv1).rgb, f);
+}
+
+// 基準球からの高度。|q|-R を桁落ちしない形で計算する
+float altitudeOf(vec3 p) {
+  vec3 q = p + vec3(0.0, 0.0, radius);
+  return (dot(p, p) + 2.0 * radius * p.z) / (length(q) + radius);
+}
+
+float heightFraction(float alt) {
+  return clamp((alt - cloudBottom) / (cloudTop - cloudBottom), 0.0, 1.0);
+}
+
+// 雲の密度。detail=false のときは細部の侵食を省いて軽くする（光のサンプル用）
+float cloudDensity(vec3 p, bool detail) {
+  float alt = altitudeOf(p);
+  if (alt < cloudBottom || alt > cloudTop) return 0.0;
+  float h = heightFraction(alt);
+  vec3 pw = p + windOffset;
+
+  // 広い範囲での雲の出やすさ（天気図に相当）
+  float weather = noise3(vec3(pw.xy / 70000.0, 0.37)).r;
+  float cov = clamp(coverage * mix(0.55, 1.45, weather), 0.0, 1.0);
+
+  // 下は平ら、上は丸い積雲らしい高さ方向の形
+  float profile = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.45, 1.0, h));
+
+  vec3 s = noise3(pw / 11000.0);
+  float lowF = s.g * 0.7 + s.b * 0.3;
+  float base = remap(s.r, -(1.0 - lowF), 1.0, 0.0, 1.0) * profile;
+  base = remap(base, 1.0 - cov, 1.0, 0.0, 1.0) * cov;
+  if (base <= 0.0) return 0.0;
+
+  if (detail) {
+    vec3 d = noise3(pw / 1400.0 + vec3(0.0, 0.0, windOffset.x / 40000.0));
+    float hf = d.g * 0.6 + d.b * 0.4;
+    // 雲の下側は細く毛羽立ち、上側はモコモコに
+    float mod_ = mix(1.0 - hf, hf, clamp(h * 6.0, 0.0, 1.0));
+    base = remap(base, mod_ * 0.35, 1.0, 0.0, 1.0);
+  }
+  return max(base, 0.0) * densityScale;
+}
+
+float hg(float c, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5) / (4.0 * PI);
+}
+
+void main() {
+  vec2 uv = v_textureCoordinates + subpixelJitter;
+  vec3 dir = rayDir(uv);
+  float tStart, tEnd;
+  if (!cloudSegment(dir, uv, tStart, tEnd)) {
+    out_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  // --- 光源 ---
+  vec3 sunDir = normalize(worldToEnu * czm_sunDirectionWC);
+  float sunH = sunDir.z;
+  vec3 sunColor = mix(vec3(1.0, 0.42, 0.16), vec3(1.0, 0.96, 0.9), smoothstep(0.0, 0.35, sunH))
+                * smoothstep(-0.06, 0.03, sunH) * 1.6;
+  vec3 skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunH));
+  vec3 skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + sunColor * 0.06;
+  float cosT = dot(dir, sunDir);
+  // 前方散乱（銀の縁）と後方散乱を混ぜる
+  float phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3) * 4.0 * PI;
+
+  // --- レイマーチ ---
+  // 画素ごとのずれはブルーノイズを画面に敷き詰めて決め、フレームごとに黄金比ずつ全体をずらす。
+  // ブルーノイズは近い画素どうしで値が偏らないので、ざらつきが細かく均一になり、TAA で早く消える
+  float blue = texelFetch(blueNoiseTex, ivec2(mod(gl_FragCoord.xy, BLUE_NOISE_SIZE)), 0).r;
+  float jitter = fract(blue + frameJitter);
+  // サンプル間隔はカメラの近くを細かく、遠くを粗く（2 乗で配置）
+  float len = tEnd - tStart;
+  float T = 1.0;
+  vec3 L = vec3(0.0);
+  float tWeighted = 0.0;
+  float prevT = tStart;
+  float lightStep = (cloudTop - cloudBottom) / float(LIGHT_STEPS) * 0.6;
+
+  for (int i = 0; i < STEPS; i++) {
+    float a = (float(i) + jitter) / float(STEPS);
+    float t = tStart + len * a * a;
+    float dt = t - prevT;
+    prevT = t;
+    if (dt <= 0.0) continue;
+    vec3 p = camPos + dir * t;
+    float dens = cloudDensity(p, true);
+    if (dens <= 0.0) continue;
+
+    // 太陽方向への光学的厚さ
+    float od = 0.0;
+    for (int j = 0; j < LIGHT_STEPS; j++) {
+      float lj = float(j) + jitter;
+      vec3 lp = p + sunDir * lightStep * lj * (1.0 + float(j) * 0.4);
+      od += cloudDensity(lp, j < 2) * lightStep * (1.0 + float(j) * 0.4);
+    }
+    float sigma = 0.035;
+    // 多重散乱の近似（Wrenninge）
+    float sunTerm = 0.0;
+    float aa = 1.0, bb = 1.0;
+    for (int k = 0; k < 3; k++) {
+      sunTerm += aa * exp(-od * sigma * bb);
+      aa *= 0.5; bb *= 0.5;
+    }
+    // パウダー効果：雲の内側の縁を少し暗くする
+    float powder = 1.0 - exp(-dens * 4.0);
+    float h = heightFraction(altitudeOf(p));
+    vec3 ambient = mix(skyBottom, skyTop, h) * (0.6 + 0.4 * h);
+    vec3 lum = sunColor * sunTerm * phase * mix(1.0, powder, 0.5) + ambient;
+
+    float ext = dens * sigma;
+    float tr = exp(-ext * dt);
+    L += T * lum * (1.0 - tr);
+    tWeighted += t * T * (1.0 - tr);
+    T *= tr;
+    if (T < 0.01) break;
+  }
+
+  // 遠くの雲は空気の層に霞ませる
+  float alpha = 1.0 - T;
+  if (alpha > 0.0) {
+    float dist = tWeighted / alpha;
+    float fade = exp(-dist / 45000.0);
+    vec3 haze = mix(skyTop, sunColor * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
+    L = mix(haze * alpha, L, fade);
+    T = mix(1.0 - alpha * 0.85, T, fade);
+  }
+  // NaN が 1 画素でも出ると、TAA の履歴を通じて画面全体に広がるので捨てておく
+  vec4 result = vec4(L, T);
+  if (any(isnan(result)) || any(isinf(result))) result = vec4(0.0, 0.0, 0.0, 1.0);
+  out_FragColor = result;
+}
+`;
+}
+
+// TAA：前フレームの結果を今のカメラに合わせて読み直し、今フレームと混ぜる
+const taaShader = /* glsl */ `
+${COMMON_GLSL}
+uniform sampler2D cloudTexture;
+uniform sampler2D historyTexture;
+uniform vec3 prevCamPos;
+uniform vec3 prevForward;
+uniform vec3 prevRight;
+uniform vec3 prevUp;
+uniform vec2 prevTanHalfFov;
+uniform vec3 windDelta;       // 前フレームから雲が風で動いた量
+uniform float historyWeight;  // 0 のときは履歴を使わない
+
+bool invalid(vec4 v) {
+  return any(isnan(v)) || any(isinf(v));
+}
+
+void main() {
+  vec2 uv = v_textureCoordinates;
+  vec4 cur = texture(cloudTexture, uv);
+  if (invalid(cur)) cur = vec4(0.0, 0.0, 0.0, 1.0);
+  if (historyWeight <= 0.0) {
+    out_FragColor = cur;
+    return;
+  }
+
+  // 周囲 3x3 の範囲。履歴の値をこの範囲に収めて、残像を防ぐ
+  vec2 texel = 1.0 / vec2(textureSize(cloudTexture, 0));
+  vec4 mn = cur;
+  vec4 mx = cur;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      if (x == 0 && y == 0) continue;
+      vec4 s = texture(cloudTexture, uv + vec2(float(x), float(y)) * texel);
+      if (invalid(s)) s = cur;
+      mn = min(mn, s);
+      mx = max(mx, s);
+    }
+  }
+
+  // 雲までのおおよその距離（雲の層に入ってから少し奥）で再投影する
+  vec3 dir = rayDir(uv);
+  float tStart, tEnd;
+  float d = cloudSegment(dir, uv, tStart, tEnd)
+    ? tStart + 0.3 * min(tEnd - tStart, 8000.0)
+    : 50000.0;
+  // 雲の模様は風で流れているので、前フレームではその分だけ風上にあった
+  vec3 pos = camPos + dir * d + windDelta;
+  vec3 rel = pos - prevCamPos;
+  float z = dot(rel, prevForward);
+  vec2 prevNdc = vec2(dot(rel, prevRight) / (z * prevTanHalfFov.x),
+                      dot(rel, prevUp) / (z * prevTanHalfFov.y));
+  vec2 prevUv = prevNdc * 0.5 + 0.5;
+  bool inside = z > 1e-3 && all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+  if (!inside) {
+    out_FragColor = cur;
+    return;
+  }
+
+  vec4 hist = texture(historyTexture, prevUv);
+  if (invalid(hist)) hist = cur;
+  hist = clamp(hist, mn, mx);
+  out_FragColor = mix(cur, hist, historyWeight);
+}
+`;
+
+const copyShader = /* glsl */ `
+uniform sampler2D sourceTexture;
+in vec2 v_textureCoordinates;
+void main() {
+  out_FragColor = texture(sourceTexture, v_textureCoordinates);
+}
+`;
+
+const compositeShader = /* glsl */ `
+uniform sampler2D colorTexture;
+uniform sampler2D cloudTexture;
+in vec2 v_textureCoordinates;
+void main() {
+  vec4 scene = texture(colorTexture, v_textureCoordinates);
+  vec4 cloud = texture(cloudTexture, v_textureCoordinates);
+  out_FragColor = vec4(scene.rgb * cloud.a + cloud.rgb, scene.a);
+}
+`;
+
+// ===== 毎フレーム渡す値 =====
+const originWC = Cesium.Cartesian3.fromDegrees(ORIGIN.lon, ORIGIN.lat, 0);
+const enuToWorld = Cesium.Transforms.eastNorthUpToFixedFrame(originWC);
+const worldToEnu4 = Cesium.Matrix4.inverseTransformation(enuToWorld, new Cesium.Matrix4());
+const worldToEnu3 = Cesium.Matrix4.getMatrix3(worldToEnu4, new Cesium.Matrix3());
+
+// 基準点で楕円体に接し、曲率が近い球を使う（子午線曲率半径と卯酉線曲率半径の幾何平均）
+const R = (() => {
+  const a = 6378137.0, e2 = 0.00669437999014;
+  const s = Math.sin(Cesium.Math.toRadians(ORIGIN.lat));
+  const w = 1 - e2 * s * s;
+  const M = (a * (1 - e2)) / Math.pow(w, 1.5);
+  const Nn = a / Math.sqrt(w);
+  return Math.sqrt(M * Nn);
+})();
+
+const QUALITY = {
+  low: { scale: 0.25, steps: 64, lightSteps: 4 },
+  mid: { scale: 0.5, steps: 96, lightSteps: 5 },
+  high: { scale: 1.0, steps: 128, lightSteps: 6 },
+};
+
+function newCamera() {
+  return {
+    pos: new Cesium.Cartesian3(),
+    forward: new Cesium.Cartesian3(),
+    right: new Cesium.Cartesian3(),
+    up: new Cesium.Cartesian3(),
+    tanHalfFov: new Cesium.Cartesian2(),
+  };
+}
+function copyCamera(src, dst) {
+  Cesium.Cartesian3.clone(src.pos, dst.pos);
+  Cesium.Cartesian3.clone(src.forward, dst.forward);
+  Cesium.Cartesian3.clone(src.right, dst.right);
+  Cesium.Cartesian3.clone(src.up, dst.up);
+  Cesium.Cartesian2.clone(src.tanHalfFov, dst.tanHalfFov);
+}
+
+const state = {
+  cam: newCamera(),
+  prevCam: newCamera(),
+  camAlt: 0,
+  windOffset: new Cesium.Cartesian3(),
+  prevWindOffset: new Cesium.Cartesian3(),
+  windDelta: new Cesium.Cartesian3(),
+  coverage: 0.55, bottom: 1500, thickness: 1800, density: 1, wind: 60,
+  quality: "mid",
+  taa: true,
+  frame: 0,
+  historyFrames: 0,   // 履歴が何フレーム分たまっているか。0 から数え直すと履歴を捨てる
+  bufferWidth: 0,
+  bufferHeight: 0,
+  subpixelJitter: new Cesium.Cartesian2(),
+  frameJitter: 0,
+};
+
+// サブピクセルのずれに使う Halton 列
+function halton(i, base) {
+  let f = 1, r = 0;
+  while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
+  return r;
+}
+
+let lastTime = performance.now();
+scene.preRender.addEventListener(() => {
+  copyCamera(state.cam, state.prevCam);
+  Cesium.Cartesian3.clone(state.windOffset, state.prevWindOffset);
+
+  const cam = scene.camera;
+  const c = state.cam;
+  Cesium.Matrix4.multiplyByPoint(worldToEnu4, cam.positionWC, c.pos);
+  state.camAlt = Math.hypot(c.pos.x, c.pos.y, c.pos.z + R) - R;
+  Cesium.Matrix3.multiplyByVector(worldToEnu3, cam.directionWC, c.forward);
+  Cesium.Matrix3.multiplyByVector(worldToEnu3, cam.rightWC, c.right);
+  Cesium.Matrix3.multiplyByVector(worldToEnu3, cam.upWC, c.up);
+  const f = cam.frustum;
+  const tanY = Math.tan(f.fovy / 2);
+  c.tanHalfFov.x = tanY * f.aspectRatio;
+  c.tanHalfFov.y = tanY;
+
+  const now = performance.now();
+  const dt = Math.min((now - lastTime) / 1000, 0.1);
+  lastTime = now;
+  state.windOffset.x -= state.wind * dt;   // 雲が東へ流れる
+  state.windOffset.y -= state.wind * 0.3 * dt;
+  Cesium.Cartesian3.subtract(state.windOffset, state.prevWindOffset, state.windDelta);
+
+  // 画面サイズが変わったら履歴は使えない
+  const w = scene.drawingBufferWidth, h = scene.drawingBufferHeight;
+  if (w !== state.bufferWidth || h !== state.bufferHeight) {
+    state.bufferWidth = w;
+    state.bufferHeight = h;
+    state.historyFrames = 0;
+  }
+  state.historyFrames++;
+  state.frame++;
+
+  if (state.taa) {
+    const scale = QUALITY[state.quality].scale;
+    const i = (state.frame % 16) + 1;
+    state.subpixelJitter.x = (halton(i, 2) - 0.5) / Math.ceil(w * scale);
+    state.subpixelJitter.y = (halton(i, 3) - 0.5) / Math.ceil(h * scale);
+    state.frameJitter = (state.frame * 0.6180339887) % 1;
+  } else {
+    state.subpixelJitter.x = state.subpixelJitter.y = 0;
+    state.frameJitter = 0;
+  }
+});
+
+// ===== ステージを作る =====
+// 構成: 雲 → TAA（雲 + 履歴）→ 履歴へコピー → 画面に合成
+let composite;
+let noiseCanvas;
+let blueNoiseCanvas;
+
+function cameraUniforms() {
+  return {
+    camPos: () => state.cam.pos,
+    camAlt: () => state.camAlt,
+    radius: R,
+    camForward: () => state.cam.forward,
+    camRight: () => state.cam.right,
+    camUp: () => state.cam.up,
+    tanHalfFov: () => state.cam.tanHalfFov,
+    cloudBottom: () => state.bottom,
+    cloudTop: () => state.bottom + state.thickness,
+  };
+}
+
+function createStage() {
+  if (composite) {
+    scene.postProcessStages.remove(composite);
+  }
+  const q = QUALITY[state.quality];
+  const id = Math.random().toString(36).slice(2, 8);
+  const ctx = scene.context;
+  // 半精度浮動小数点が使えれば、明るさの段差（バンディング）が出にくい
+  const pixelDatatype = ctx.halfFloatingPointTexture && ctx.colorBufferHalfFloat
+    ? Cesium.PixelDatatype.HALF_FLOAT
+    : Cesium.PixelDatatype.UNSIGNED_BYTE;
+
+  const cloudStage = new Cesium.PostProcessStage({
+    name: `clouds_${id}`,
+    fragmentShader: cloudShader(q.steps, q.lightSteps),
+    textureScale: q.scale,
+    pixelDatatype,
+    uniforms: {
+      ...cameraUniforms(),
+      noiseTex: noiseCanvas,
+      blueNoiseTex: blueNoiseCanvas,
+      worldToEnu: worldToEnu3,
+      coverage: () => state.coverage,
+      densityScale: () => state.density,
+      windOffset: () => state.windOffset,
+      subpixelJitter: () => state.subpixelJitter,
+      frameJitter: () => state.frameJitter,
+    },
+  });
+  const historyName = `cloudHistory_${id}`;
+  const taaStage = new Cesium.PostProcessStage({
+    name: `cloudTaa_${id}`,
+    fragmentShader: taaShader,
+    textureScale: q.scale,
+    pixelDatatype,
+    uniforms: {
+      ...cameraUniforms(),
+      cloudTexture: cloudStage.name,
+      historyTexture: historyName,
+      prevCamPos: () => state.prevCam.pos,
+      prevForward: () => state.prevCam.forward,
+      prevRight: () => state.prevCam.right,
+      prevUp: () => state.prevCam.up,
+      prevTanHalfFov: () => state.prevCam.tanHalfFov,
+      windDelta: () => state.windDelta,
+      historyWeight: () => (state.taa && state.historyFrames > 2 ? 0.9 : 0.0),
+    },
+  });
+  const historyStage = new Cesium.PostProcessStage({
+    name: historyName,
+    fragmentShader: copyShader,
+    textureScale: q.scale,
+    pixelDatatype,
+    uniforms: { sourceTexture: taaStage.name },
+  });
+  // Cesium は後処理の出力テクスチャを毎フレームクリアし、条件が同じステージ同士で使い回す。
+  // clearColor を undefined にすると、このステージだけの、クリアされないテクスチャになる。
+  // これを前フレームの結果（履歴）として使う。非公開のプロパティなので Cesium の更新で動かなくなる可能性がある。
+  historyStage._clearColor = undefined;
+
+  const compositeStage = new Cesium.PostProcessStage({
+    name: `cloudComposite_${id}`,
+    fragmentShader: compositeShader,
+    uniforms: { cloudTexture: taaStage.name },
+  });
+  composite = scene.postProcessStages.add(
+    new Cesium.PostProcessStageComposite({
+      stages: [cloudStage, taaStage, historyStage, compositeStage],
+      inputPreviousStageTexture: false,
+    }),
+  );
+  state.historyFrames = 0;
+}
+
+// ===== UI =====
+function bindSlider(id, key, format) {
+  const input = document.getElementById(id);
+  const out = document.getElementById(`${id}Out`);
+  const update = () => {
+    const v = Number(input.value);
+    if (key) state[key] = v;
+    out.textContent = format(v);
+  };
+  input.addEventListener("input", update);
+  update();
+  return input;
+}
+bindSlider("coverage", "coverage", (v) => `${Math.round(v * 100)}%`);
+bindSlider("bottom", "bottom", (v) => `${v.toLocaleString()} m`);
+bindSlider("thickness", "thickness", (v) => `${v.toLocaleString()} m`);
+bindSlider("density", "density", (v) => v.toFixed(2));
+bindSlider("wind", "wind", (v) => `${v} m/s`);
+
+const hourInput = bindSlider("hour", null, (v) => {
+  const h = Math.floor(v), m = Math.round((v - h) * 60);
+  return `${h}:${String(m).padStart(2, "0")}`;
+});
+function applyHour() {
+  // 2026-11-20 の日本時間（UTC+9）
+  const v = Number(hourInput.value);
+  const utc = Date.UTC(2026, 10, 20, 0, 0, 0) + (v - 9) * 3600 * 1000;
+  viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(utc));
+}
+hourInput.addEventListener("input", applyHour);
+applyHour();
+
+const qualitySelect = document.getElementById("quality");
+qualitySelect.addEventListener("change", () => {
+  state.quality = qualitySelect.value;
+  createStage();
+});
+
+const taaInput = document.getElementById("taa");
+taaInput.addEventListener("change", () => {
+  state.taa = taaInput.checked;
+  state.historyFrames = 0;
+});
+
+// ノイズ生成は少し時間がかかるので、最初の描画のあとに行う
+setTimeout(() => {
+  const t0 = performance.now();
+  noiseCanvas = buildNoiseCanvas();
+  blueNoiseCanvas = buildBlueNoiseCanvas();
+  state.quality = qualitySelect.value;
+  createStage();
+  const status = document.getElementById("status");
+  status.textContent = `ノイズ生成 ${Math.round(performance.now() - t0)} ms`;
+  setTimeout(() => status.remove(), 3000);
+}, 50);
+</script>
+</body>
+</html>
