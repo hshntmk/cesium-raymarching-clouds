@@ -46,6 +46,51 @@ Cesium に合わせて手を入れた点が3つあります。
 - 精度：地球中心の座標を float32 で扱うと誤差が大きいので、基準点を原点にした ENU 座標で計算しています。カメラの位置と高度は JS 側の倍精度で求めて渡します。球との交点も、桁落ちしない式で求めています。
 - 履歴：Cesium は後処理の出力テクスチャを毎フレームクリアし、条件が同じステージ同士で使い回します。そこで履歴用のステージだけ `_clearColor` を `undefined` にして、専用でクリアされないテクスチャにしています。
 
+## 使っている手法と出典
+
+各手法の元の文献と、このサンプルでどう使っているかです。係数などは見た目に合わせて調整しているので、文献の値とは一致しません。
+
+### 雲の形
+
+雲の形を作る大部分は、Horizon Zero Dawn の雲の手法 [1] に沿っています。ノイズは Perlin-Worley ノイズで、Perlin ノイズ [2] の上に、反転した Worley ノイズ [3] の fbm を重ねて、モコモコした塊にしています。Perlin ノイズは改良版 [2] の形で、補間に5次の曲線を使い、勾配は12方向から選びます。どちらのノイズも周期的に作り、64³ のテクスチャに入れてタイル状に繰り返します。
+
+密度は次の順に決めます。まず広い範囲で雲の出やすさ（天気図に相当）を出します。次に、高さによって形を変えて、下は平ら、上は丸くします。そのうえで雲量に応じて、`remap` で薄いところを削ります。最後に細かいノイズで縁を侵食します。
+
+### 光の計算
+
+視線方向の明るさは、Frostbite の手法 [4] にならい、サンプル間隔の中で透過率が下がる分を解析的に積分して足していきます（`L += T * lum * (1.0 - tr)`）。サンプル間隔を変えても、明るさが変わりにくくなります。
+
+太陽光の減衰は Beer-Lambert の法則で計算しています。多重散乱は Oz の近似 [5] を使い、減衰と寄与をそれぞれ半分にしながら3回足して、厚い雲の内側が暗くなりすぎないようにしています。雲の縁の内側を少し暗くするのは、[1] のパウダー効果を弱めにかけたものです。
+
+散乱の向きは Henyey-Greenstein の位相関数 [6] で表します。前方散乱（太陽側の縁が光る）と後方散乱の2つのローブを混ぜる形は、[7] によるものです。
+
+遠くの雲を霞ませる処理と、レイマーチのサンプルを2乗の間隔で並べる処理は、文献によらない簡易的なものです。
+
+### TAA とノイズ
+
+TAA で前フレームの値を今フレームの周囲 3×3 画素の最小値と最大値の範囲に収める方法は、[8] によるものです。サブピクセルのずれには Halton 列 [9]（基数 2 と 3）を使っています。
+
+画素ごとのずれに使うブルーノイズは、void-and-cluster 法 [10] で作ります。フレームごとに黄金比を足してずらす方法は、[11] で紹介されているものです。
+
+### 幾何計算
+
+雲の層は、基準点で楕円体に接する球で近似しています。半径には、子午線曲率半径と卯酉線曲率半径の幾何平均を使っています。視線と球の交点は、2次方程式の解の公式をそのまま使うと桁落ちするので、[12] にある形で求めています。
+
+### 文献
+
+1. Andrew Schneider, Nathan Vos. "The Real-time Volumetric Cloudscapes of Horizon: Zero Dawn". SIGGRAPH 2015, Advances in Real-Time Rendering in Games. https://advances.realtimerendering.com/s2015/The%20Real-time%20Volumetric%20Cloudscapes%20of%20Horizon%20-%20Zero%20Dawn%20-%20ARTR.pdf
+2. Ken Perlin. "Improving Noise". ACM Transactions on Graphics 21(3), 681–682, 2002（SIGGRAPH 2002）. https://doi.org/10.1145/566654.566636
+3. Steven Worley. "A Cellular Texture Basis Function". SIGGRAPH 1996, 291–294. https://doi.org/10.1145/237170.237267
+4. Sébastien Hillaire. "Towards Unified and Physically-Based Volumetric Lighting in Frostbite". SIGGRAPH 2015, Advances in Real-Time Rendering in Games. スライドの題は "Physically Based and Unified Volumetric Rendering in Frostbite"。https://advances.realtimerendering.com/s2015/index.html
+5. Magnus Wrenninge, Chris Kulla, Viktor Lundqvist. "Oz: The Great and Volumetric". SIGGRAPH 2013 Talks. https://fpsunflower.github.io/ckulla/data/oz_volumes.pdf
+6. L. G. Henyey, J. L. Greenstein. "Diffuse radiation in the Galaxy". The Astrophysical Journal 93, 70–83, 1941. https://doi.org/10.1086/144246
+7. Sébastien Hillaire. "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite". SIGGRAPH 2016, Physically Based Shading in Theory and Practice. https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016_pbs_frostbite_sky_clouds.pdf
+8. Brian Karis. "High-Quality Temporal Supersampling". SIGGRAPH 2014, Advances in Real-Time Rendering in Games. https://advances.realtimerendering.com/s2014/index.html
+9. J. H. Halton. "On the efficiency of certain quasi-random sequences of points in evaluating multi-dimensional integrals". Numerische Mathematik 2, 84–90, 1960. https://doi.org/10.1007/BF01386213
+10. Robert Ulichney. "The void-and-cluster method for dither array generation". Proc. SPIE 1913, 332–343, 1993. https://doi.org/10.1117/12.152707
+11. Alan Wolfe. "Animating Noise For Integration Over Time". 2017. https://blog.demofox.org/2017/10/31/animating-noise-for-integration-over-time/
+12. W. H. Press ほか. "Numerical Recipes". 5.6 節 "Quadratic and Cubic Equations". https://numerical.recipes/
+
 ## 制限
 
 - 履歴用ステージの `_clearColor` は非公開のプロパティです。CesiumJS を更新すると TAA が動かなくなる可能性があります。そのときは、チェックを外せば TAA なしで描画できます。
