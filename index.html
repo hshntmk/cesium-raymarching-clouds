@@ -11,6 +11,7 @@
     #panel {
       position: absolute; left: 12px; top: 12px; z-index: 10;
       width: 230px; padding: 12px 14px; border-radius: 8px;
+      max-height: calc(100% - 60px); overflow: auto;
       background: oklch(0.98 0.01 80 / 0.92); color: oklch(0.3 0.01 60);
       border: 1px solid oklch(0.88 0.02 70);
       font: 13px/1.4 system-ui, "Hiragino Sans", sans-serif;
@@ -23,18 +24,26 @@
     #panel select { grid-column: 1 / 3; }
     #panel label.check { align-items: center; }
     #panel label.check input { margin: 0; }
+    #panel .sep { margin-top: 10px; border-top: 1px solid oklch(0.88 0.02 70); }
     #status { margin-top: 10px; font-size: 12px; color: oklch(0.5 0.01 60); }
   </style>
 </head>
 <body>
 <div id="cesiumContainer"></div>
 <div id="panel">
-  <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
+  <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合">低層の雲量 <output id="coverageOut"></output>
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
-  <label title="雲の下端の高さ（楕円体高）">雲底 <output id="bottomOut"></output>
+  <label title="低層の雲の形。左ほど低く平たく広がる層雲、右ほど盛り上がる積雲。場所によって少しずつ変わる">低層の形 <output id="lowTypeOut"></output>
+    <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
+  <label title="低層の雲の下端の高さ（楕円体高）">雲底 <output id="bottomOut"></output>
     <input id="bottom" type="range" min="200" max="6000" step="50" value="1500" /></label>
-  <label title="雲の層の厚さ">厚さ <output id="thicknessOut"></output>
+  <label title="低層の雲の層の厚さ">厚さ <output id="thicknessOut"></output>
     <input id="thickness" type="range" min="300" max="6000" step="50" value="1800" /></label>
+  <label title="高さ 4.5 km あたりの、小さな塊が並ぶ雲（高積雲）の量">中層の雲量 <output id="midCoverageOut"></output>
+    <input id="midCoverage" type="range" min="0" max="1" step="0.01" value="0.3" /></label>
+  <label title="高さ 9 km あたりの、すじ状の薄い雲（巻雲）の量">上層の雲量 <output id="highCoverageOut"></output>
+    <input id="highCoverage" type="range" min="0" max="1" step="0.01" value="0.4" /></label>
+  <div class="sep"></div>
   <label title="雲の濃さ。上げるほど光を通しにくくなる">濃さ <output id="densityOut"></output>
     <input id="density" type="range" min="0.1" max="3" step="0.05" value="1" /></label>
   <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）">風 <output id="windOut"></output>
@@ -293,8 +302,15 @@ uniform vec3 camForward;
 uniform vec3 camRight;
 uniform vec3 camUp;
 uniform vec2 tanHalfFov;
-uniform float cloudBottom;
+// 雲の層。低層と中層は厚みのある球殻、上層（巻雲）は厚みのない球面として扱う
+uniform float cloudBottom;   // 低層
 uniform float cloudTop;
+uniform float midBottom;     // 中層
+uniform float midTop;
+uniform float highAlt;       // 上層
+uniform float coverage;      // 低層の雲量
+uniform float midCoverage;
+uniform float highCoverage;
 in vec2 v_textureCoordinates;
 
 const float MAX_MARCH = 90000.0;
@@ -329,18 +345,18 @@ float sceneDistance(vec2 uv, vec3 dir) {
   return zDist / max(dot(dir, camForward), 1e-4);
 }
 
-// 高度 alt の点 p から dir 方向に進んだとき、雲の層を通る区間 [tStart, tEnd]
-bool shellSegment(vec3 p, float alt, vec3 dir, out float tStart, out float tEnd) {
+// 高度 alt の点 p から dir 方向に進んだとき、高度 bottom〜top の球殻を通る区間 [tStart, tEnd]
+bool shellSegment(vec3 p, float alt, vec3 dir, float bottom, float top, out float tStart, out float tEnd) {
   vec3 o = p + vec3(0.0, 0.0, radius);
   float b = dot(o, dir);
-  float cB = (alt - cloudBottom) * (2.0 * radius + alt + cloudBottom);
-  float cT = (alt - cloudTop) * (2.0 * radius + alt + cloudTop);
+  float cB = (alt - bottom) * (2.0 * radius + alt + bottom);
+  float cT = (alt - top) * (2.0 * radius + alt + top);
   float b0, b1, t0, t1;
   bool hitB = sphereHit(b, cB, b0, b1);
   bool hitT = sphereHit(b, cT, t0, t1);
-  if (alt < cloudBottom) {
+  if (alt < bottom) {
     tStart = b1; tEnd = t1;
-  } else if (alt > cloudTop) {
+  } else if (alt > top) {
     if (!hitT || t1 < 0.0) return false;
     tStart = max(t0, 0.0);
     tEnd = (hitB && b0 > 0.0) ? b0 : t1;
@@ -351,10 +367,22 @@ bool shellSegment(vec3 p, float alt, vec3 dir, out float tStart, out float tEnd)
   return tEnd > tStart;
 }
 
-// 視線が雲の層を通る区間。地形や建物で手前に打ち切る
-bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
-  if (!shellSegment(camPos, camAlt, dir, tStart, tEnd)) return false;
-  tEnd = min(tEnd, sceneDistance(uv, dir));
+// 高度 alt の点 p から dir 方向に進んだとき、高度 h の球面に当たるまでの距離（上層の巻雲用）
+bool sheetHit(vec3 p, float alt, vec3 dir, float h, out float t) {
+  vec3 o = p + vec3(0.0, 0.0, radius);
+  float c = (alt - h) * (2.0 * radius + alt + h);
+  float t0, t1;
+  if (!sphereHit(dot(o, dir), c, t0, t1)) return false;
+  if (alt < h) t = t1;
+  else if (t0 > 0.0) t = t0;
+  else return false;
+  return t > 0.0;
+}
+
+// 視線が高度 bottom〜top の層を通る区間。地形や建物（sceneT）で手前に打ち切る
+bool layerSegment(vec3 dir, float sceneT, float bottom, float top, out float tStart, out float tEnd) {
+  if (!shellSegment(camPos, camAlt, dir, bottom, top, tStart, tEnd)) return false;
+  tEnd = min(tEnd, sceneT);
   tEnd = min(tEnd, tStart + MAX_MARCH);
   return tEnd > tStart;
 }
@@ -364,10 +392,11 @@ bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
 const DENSITY_GLSL = /* glsl */ `
 uniform sampler2D noiseTex;
 uniform mat3 worldToEnu;
-uniform float coverage;
 uniform float densityScale;
+uniform float lowType;       // 低層の形。0: 層雲, 0.5: 層積雲, 1: 積雲
 uniform vec3 windOffset;
 const float NOISE_N = 64.0;
+const float CIRRUS_DEPTH = 0.3;  // 巻雲の濃さ（真上を見たときの光学的厚さの最大値）
 const float PI = 3.14159265;
 
 float remap(float v, float l0, float h0, float l1, float h1) {
@@ -415,19 +444,19 @@ float heightFraction(float alt) {
   return clamp((alt - cloudBottom) / (cloudTop - cloudBottom), 0.0, 1.0);
 }
 
-// 雲の密度。detail=false のときは細部の侵食を省いて軽くする（光のサンプル用）
-float cloudDensity(vec3 p, bool detail) {
-  float alt = altitudeOf(p);
-  if (alt < cloudBottom || alt > cloudTop) return 0.0;
+// 低層の雲（層雲〜積雲）。detail=false のときは細部の侵食を省いて軽くする（光のサンプル用）
+float lowDensity(vec3 p, float alt, bool detail) {
+  if (coverage <= 0.0 || alt < cloudBottom || alt > cloudTop) return 0.0;
   float h = heightFraction(alt);
   vec3 pw = p + windOffset;
 
-  // 広い範囲での雲の出やすさ（天気図に相当）
-  float weather = noise3(vec3(pw.xy / 70000.0, 0.37)).r;
-  float cov = clamp(coverage * mix(0.55, 1.45, weather), 0.0, 1.0);
+  // 広い範囲での雲の出やすさ（天気図に相当）と、雲の形の場所ごとの違い
+  vec3 weather = noise3(vec3(pw.xy / 70000.0, 0.37));
+  float cov = clamp(coverage * mix(0.55, 1.45, weather.r), 0.0, 1.0);
+  float type = clamp(lowType + (weather.g - 0.5) * 0.6, 0.0, 1.0);
 
-  // 下は平ら、上は丸い積雲らしい高さ方向の形
-  float profile = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.45, 1.0, h));
+  // 高さ方向の形。積雲は下が平らで上が丸く高く、層雲は低く平たい
+  float profile = smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(mix(0.12, 0.45, type), mix(0.3, 1.0, type), h));
 
   vec3 s = noise3(pw / 11000.0);
   float lowF = s.g * 0.7 + s.b * 0.3;
@@ -444,11 +473,53 @@ float cloudDensity(vec3 p, bool detail) {
   }
   return max(base, 0.0) * densityScale;
 }
+
+// 中層の雲（高積雲）。低層より小さな塊が並び、薄い
+float midDensity(vec3 p, float alt, bool detail) {
+  if (midCoverage <= 0.0 || alt < midBottom || alt > midTop) return 0.0;
+  float h = clamp((alt - midBottom) / (midTop - midBottom), 0.0, 1.0);
+  vec3 pw = p + windOffset * 1.5;  // 上空ほど風が強い
+
+  float weather = noise3(vec3(pw.xy / 50000.0, 0.83)).r;
+  float cov = clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
+  float profile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.35, 1.0, h));
+
+  vec3 s = noise3(pw / vec3(4500.0, 4500.0, 3000.0) + vec3(0.5, 0.5, 0.0));
+  float base = remap(s.r, -(1.0 - s.g), 1.0, 0.0, 1.0) * profile;
+  base = remap(base, 1.0 - cov, 1.0, 0.0, 1.0) * cov;
+  if (base <= 0.0) return 0.0;
+
+  if (detail) {
+    vec3 d = noise3(pw / 700.0);
+    base = remap(base, (d.g * 0.6 + d.b * 0.4) * 0.4, 1.0, 0.0, 1.0);
+  }
+  return max(base, 0.0) * densityScale * 0.7;
+}
+
+// 雲の密度。低層と中層は高さが重ならないので足すだけでよい
+float cloudDensity(vec3 p, bool detail) {
+  float alt = altitudeOf(p);
+  return lowDensity(p, alt, detail) + midDensity(p, alt, detail);
+}
+
+// 上層の巻雲。高度 highAlt の球面上の濃さ [0,1] を返す。
+// 風の向き（東西）に引き伸ばしたノイズを、別のノイズでゆがめて筋にする
+float cirrusDensity(vec3 p) {
+  if (highCoverage <= 0.0) return 0.0;
+  vec3 pw = p + windOffset * 2.5;
+  float warp = noise3(vec3(pw.xy / 30000.0, 0.15)).r;
+  float shape = noise3(vec3(pw.x / 80000.0, pw.y / 12000.0 + warp * 0.3, 0.52)).r;
+  vec3 f = noise3(vec3(pw.x / 30000.0, pw.y / 2500.0 + warp * 0.8, 0.27));
+  float fibers = remap(f.g * 0.7 + f.b * 0.3, 0.3, 1.0, 0.0, 1.0);
+  float base = remap(shape, 1.0 - highCoverage, 1.0, 0.0, 1.0);
+  return clamp(base * fibers * 1.6, 0.0, 1.0);
+}
 `;
 
 function cloudShader(steps, lightSteps) {
   return /* glsl */ `
 #define STEPS ${steps}
+#define MID_STEPS ${Math.round(steps / 2)}
 #define LIGHT_STEPS ${lightSteps}
 ${COMMON_GLSL}
 ${DENSITY_GLSL}
@@ -457,47 +528,35 @@ uniform float frameJitter;    // フレームごとのサンプル位置のず�
 uniform sampler2D blueNoiseTex;
 
 const float BLUE_NOISE_SIZE = 64.0;
+const float SIGMA = 0.035;
+
+// 光源と空の色。main で1回だけ決める
+vec3 sunDir;
+vec3 sunColor;
+vec3 skyTop;
+vec3 skyBottom;
+vec3 hazeColor;
+float cosT;
+float phase;
 
 float hg(float c, float g) {
   float g2 = g * g;
   return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * c, 1.5) / (4.0 * PI);
 }
 
-void main() {
-  vec2 uv = v_textureCoordinates + subpixelJitter;
-  vec3 dir = rayDir(uv);
-  float tStart, tEnd;
-  if (!cloudSegment(dir, uv, tStart, tEnd)) {
-    out_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-    return;
-  }
-
-  // --- 光源 ---
-  vec3 sunDir = normalize(worldToEnu * czm_sunDirectionWC);
-  float sunH = sunDir.z;
-  vec3 sunColor = mix(vec3(1.0, 0.42, 0.16), vec3(1.0, 0.96, 0.9), smoothstep(0.0, 0.35, sunH))
-                * smoothstep(-0.06, 0.03, sunH) * 1.6;
-  vec3 skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunH));
-  vec3 skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + sunColor * 0.06;
-  float cosT = dot(dir, sunDir);
-  // 前方散乱（銀の縁）と後方散乱を混ぜる
-  float phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3) * 4.0 * PI;
-
-  // --- レイマーチ ---
-  // 画素ごとのずれはブルーノイズを画面に敷き詰めて決め、フレームごとに黄金比ずつ全体をずらす。
-  // ブルーノイズは近い画素どうしで値が偏らないので、ざらつきが細かく均一になり、TAA で早く消える
-  float blue = texelFetch(blueNoiseTex, ivec2(mod(gl_FragCoord.xy, BLUE_NOISE_SIZE)), 0).r;
-  float jitter = fract(blue + frameJitter);
+// 低層か中層の雲を1つレイマーチする。戻り値は (その層の色, 透過率)、dist は層までの平均距離
+vec4 marchLayer(vec3 dir, float tStart, float tEnd, int steps, float bottom, float top, float jitter, out float dist) {
   // サンプル間隔はカメラの近くを細かく、遠くを粗く（2 乗で配置）
   float len = tEnd - tStart;
   float T = 1.0;
   vec3 L = vec3(0.0);
   float tWeighted = 0.0;
   float prevT = tStart;
-  float lightStep = (cloudTop - cloudBottom) / float(LIGHT_STEPS) * 0.6;
+  float lightStep = (top - bottom) / float(LIGHT_STEPS) * 0.6;
 
   for (int i = 0; i < STEPS; i++) {
-    float a = (float(i) + jitter) / float(STEPS);
+    if (i >= steps) break;
+    float a = (float(i) + jitter) / float(steps);
     float t = tStart + len * a * a;
     float dt = t - prevT;
     prevT = t;
@@ -513,37 +572,122 @@ void main() {
       vec3 lp = p + sunDir * lightStep * lj * (1.0 + float(j) * 0.4);
       od += cloudDensity(lp, j < 2) * lightStep * (1.0 + float(j) * 0.4);
     }
-    float sigma = 0.035;
     // 多重散乱の近似（Wrenninge）
     float sunTerm = 0.0;
     float aa = 1.0, bb = 1.0;
     for (int k = 0; k < 3; k++) {
-      sunTerm += aa * exp(-od * sigma * bb);
+      sunTerm += aa * exp(-od * SIGMA * bb);
       aa *= 0.5; bb *= 0.5;
     }
     // パウダー効果：雲の内側の縁を少し暗くする
     float powder = 1.0 - exp(-dens * 4.0);
-    float h = heightFraction(altitudeOf(p));
+    float h = clamp((altitudeOf(p) - bottom) / (top - bottom), 0.0, 1.0);
     vec3 ambient = mix(skyBottom, skyTop, h) * (0.6 + 0.4 * h);
     vec3 lum = sunColor * sunTerm * phase * mix(1.0, powder, 0.5) + ambient;
 
-    float ext = dens * sigma;
-    float tr = exp(-ext * dt);
+    float tr = exp(-dens * SIGMA * dt);
     L += T * lum * (1.0 - tr);
     tWeighted += t * T * (1.0 - tr);
     T *= tr;
     if (T < 0.01) break;
   }
+  dist = T < 1.0 ? tWeighted / (1.0 - T) : tStart;
+  return vec4(L, T);
+}
 
-  // 遠くの雲は空気の層に霞ませる
-  float alpha = 1.0 - T;
-  if (alpha > 0.0) {
-    float dist = tWeighted / alpha;
-    float fade = exp(-dist / 45000.0);
-    vec3 haze = mix(skyTop, sunColor * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
-    L = mix(haze * alpha, L, fade);
-    T = mix(1.0 - alpha * 0.85, T, fade);
+// 上層の巻雲。薄い氷の雲なので、自分の影は考えず、厚みのない面として光を返す
+vec4 cirrusLayer(vec3 dir, float t) {
+  vec3 p = camPos + dir * t;
+  float c = cirrusDensity(p);
+  if (c <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+  // 斜めに見るほど、雲の中を通る距離が長くなる
+  vec3 up = normalize(p + vec3(0.0, 0.0, radius));
+  float mu = max(abs(dot(dir, up)), 0.08);
+  float a = 1.0 - exp(-c * CIRRUS_DEPTH / mu);
+  // 氷の粒は前方へ強く散乱するので、太陽の近くの巻雲は明るく光る
+  float ph = min(mix(hg(cosT, 0.8), hg(cosT, -0.2), 0.3) * 4.0 * PI, 8.0);
+  vec3 lum = sunColor * ph * 0.7 + skyTop * 1.1 + 0.04;
+  return vec4(lum * a, 1.0 - a);
+}
+
+// 遠くの雲は空気の層に霞ませる。scale は霞む距離の目安
+vec4 hazed(vec4 c, float dist, float scale) {
+  float alpha = 1.0 - c.a;
+  if (alpha <= 0.0) return c;
+  float fade = exp(-dist / scale);
+  return vec4(mix(hazeColor * alpha, c.rgb, fade), mix(1.0 - alpha * 0.85, c.a, fade));
+}
+
+void main() {
+  vec2 uv = v_textureCoordinates + subpixelJitter;
+  vec3 dir = rayDir(uv);
+  float sceneT = sceneDistance(uv, dir);
+
+  // 視線が通る層を集めて、近い順に並べる。kind は 0: 低層, 1: 中層, 2: 上層
+  float start[3] = float[3](0.0, 0.0, 0.0);
+  float end[3] = float[3](0.0, 0.0, 0.0);
+  int kind[3] = int[3](0, 0, 0);
+  int n = 0;
+  float s, e;
+  if (coverage > 0.0 && layerSegment(dir, sceneT, cloudBottom, cloudTop, s, e)) {
+    start[n] = s; end[n] = e; kind[n] = 0; n++;
   }
+  if (midCoverage > 0.0 && layerSegment(dir, sceneT, midBottom, midTop, s, e)) {
+    start[n] = s; end[n] = e; kind[n] = 1; n++;
+  }
+  if (highCoverage > 0.0 && sheetHit(camPos, camAlt, dir, highAlt, s) && s < sceneT) {
+    start[n] = s; end[n] = s; kind[n] = 2; n++;
+  }
+  if (n == 0) {
+    out_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      if (j + 1 < n && start[j + 1] < start[j]) {
+        float ts = start[j]; start[j] = start[j + 1]; start[j + 1] = ts;
+        float te = end[j]; end[j] = end[j + 1]; end[j + 1] = te;
+        int tk = kind[j]; kind[j] = kind[j + 1]; kind[j + 1] = tk;
+      }
+    }
+  }
+
+  // --- 光源 ---
+  sunDir = normalize(worldToEnu * czm_sunDirectionWC);
+  float sunH = sunDir.z;
+  sunColor = mix(vec3(1.0, 0.42, 0.16), vec3(1.0, 0.96, 0.9), smoothstep(0.0, 0.35, sunH))
+           * smoothstep(-0.06, 0.03, sunH) * 1.6;
+  skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunH));
+  skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + sunColor * 0.06;
+  cosT = dot(dir, sunDir);
+  // 前方散乱（銀の縁）と後方散乱を混ぜる
+  phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3) * 4.0 * PI;
+  hazeColor = mix(skyTop, sunColor * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
+
+  // 画素ごとのずれはブルーノイズを画面に敷き詰めて決め、フレームごとに黄金比ずつ全体をずらす。
+  // ブルーノイズは近い画素どうしで値が偏らないので、ざらつきが細かく均一になり、TAA で早く消える
+  float blue = texelFetch(blueNoiseTex, ivec2(mod(gl_FragCoord.xy, BLUE_NOISE_SIZE)), 0).r;
+  float jitter = fract(blue + frameJitter);
+
+  // 近い層から順に重ねる。上空の空気は薄いので、高い層ほど霞みにくくする
+  vec3 L = vec3(0.0);
+  float T = 1.0;
+  for (int k = 0; k < 3; k++) {
+    if (k >= n) break;
+    vec4 c;
+    float dist;
+    if (kind[k] == 0) {
+      c = hazed(marchLayer(dir, start[k], end[k], STEPS, cloudBottom, cloudTop, jitter, dist), dist, 45000.0);
+    } else if (kind[k] == 1) {
+      c = hazed(marchLayer(dir, start[k], end[k], MID_STEPS, midBottom, midTop, jitter, dist), dist, 70000.0);
+    } else {
+      c = hazed(cirrusLayer(dir, start[k]), start[k], 150000.0);
+    }
+    L += T * c.rgb;
+    T *= c.a;
+    if (T < 0.01) break;
+  }
+
   // NaN が 1 画素でも出ると、TAA の履歴を通じて画面全体に広がるので捨てておく
   vec4 result = vec4(L, T);
   if (any(isnan(result)) || any(isinf(result))) result = vec4(0.0, 0.0, 0.0, 1.0);
@@ -592,14 +736,23 @@ void main() {
     }
   }
 
-  // 雲までのおおよその距離（雲の層に入ってから少し奥）で再投影する
+  // いちばん手前の雲の層までのおおよその距離（層に入ってから少し奥）で再投影する
   vec3 dir = rayDir(uv);
-  float tStart, tEnd;
-  float d = cloudSegment(dir, uv, tStart, tEnd)
-    ? tStart + 0.3 * min(tEnd - tStart, 8000.0)
-    : 50000.0;
+  float sceneT = sceneDistance(uv, dir);
+  float d = 50000.0;
+  float windScale = 1.0;  // 層ごとの風の強さ（雲の段と同じ倍率）
+  float s, e;
+  if (coverage > 0.0 && layerSegment(dir, sceneT, cloudBottom, cloudTop, s, e)) {
+    d = s + 0.3 * min(e - s, 8000.0);
+  } else if (midCoverage > 0.0 && layerSegment(dir, sceneT, midBottom, midTop, s, e)) {
+    d = s + 0.3 * min(e - s, 4000.0);
+    windScale = 1.5;
+  } else if (highCoverage > 0.0 && sheetHit(camPos, camAlt, dir, highAlt, s) && s < sceneT) {
+    d = s;
+    windScale = 2.5;
+  }
   // 雲の模様は風で流れているので、前フレームではその分だけ風上にあった
-  vec3 pos = camPos + dir * d + windDelta;
+  vec3 pos = camPos + dir * d + windDelta * windScale;
   vec3 rel = pos - prevCamPos;
   float z = dot(rel, prevForward);
   vec2 prevNdc = vec2(dot(rel, prevRight) / (z * prevTanHalfFov.x),
@@ -627,6 +780,20 @@ ${COMMON_GLSL}
 ${DENSITY_GLSL}
 uniform float shadowEnabled;
 
+// 点 p から太陽の方へ、高度 bottom〜top の層を steps 歩で進んだときの雲の厚さ
+float layerDepth(vec3 p, float alt, vec3 sunDir, float bottom, float top, int steps) {
+  float tStart, tEnd;
+  if (!shellSegment(p, alt, sunDir, bottom, top, tStart, tEnd)) return 0.0;
+  tEnd = min(tEnd, tStart + 30000.0);
+  float dt = (tEnd - tStart) / float(steps);
+  float od = 0.0;
+  for (int i = 0; i < SHADOW_STEPS; i++) {
+    if (i >= steps) break;
+    od += cloudDensity(p + sunDir * (tStart + (float(i) + 0.5) * dt), false) * dt;
+  }
+  return od;
+}
+
 void main() {
   vec2 uv = v_textureCoordinates;
   out_FragColor = vec4(1.0);
@@ -640,17 +807,16 @@ void main() {
   if (sunDir.z < -0.02) return;  // 日が沈んでいる
 
   vec3 p = camPos + dir * dist;
-  float tStart, tEnd;
-  if (!shellSegment(p, altitudeOf(p), sunDir, tStart, tEnd)) return;
-  tEnd = min(tEnd, tStart + 30000.0);
-
-  float dt = (tEnd - tStart) / float(SHADOW_STEPS);
+  float alt = altitudeOf(p);
   float od = 0.0;
-  for (int i = 0; i < SHADOW_STEPS; i++) {
-    vec3 sp = p + sunDir * (tStart + (float(i) + 0.5) * dt);
-    od += cloudDensity(sp, false) * dt;
-  }
+  if (coverage > 0.0) od += layerDepth(p, alt, sunDir, cloudBottom, cloudTop, SHADOW_STEPS);
+  if (midCoverage > 0.0) od += layerDepth(p, alt, sunDir, midBottom, midTop, SHADOW_STEPS / 2);
   float trans = exp(-od * 0.035 * 0.5);
+  // 巻雲は薄いので、影もごく薄い
+  float t;
+  if (highCoverage > 0.0 && sheetHit(p, alt, sunDir, highAlt, t)) {
+    trans *= mix(1.0, exp(-cirrusDensity(p + sunDir * t) * CIRRUS_DEPTH / max(sunDir.z, 0.1)), 0.5);
+  }
   // 影の中でも空からの光は届くので、真っ黒にはしない。日が低いときは影を弱める
   float strength = smoothstep(-0.02, 0.1, sunDir.z);
   float lit = mix(1.0, mix(0.35, 1.0, trans), strength);
@@ -726,7 +892,9 @@ const state = {
   windOffset: new Cesium.Cartesian3(),
   prevWindOffset: new Cesium.Cartesian3(),
   windDelta: new Cesium.Cartesian3(),
-  coverage: 0.55, bottom: 1500, thickness: 1800, density: 1, wind: 60,
+  coverage: 0.55, lowType: 0.8, bottom: 1500, thickness: 1800,
+  midCoverage: 0.3, highCoverage: 0.4,
+  density: 1, wind: 60,
   quality: "mid",
   taa: true,
   shadows: true,
@@ -792,10 +960,18 @@ scene.preRender.addEventListener(() => {
 });
 
 // ===== ステージを作る =====
-// 構成: 雲 → 地面の影 → TAA（雲 + 履歴）→ 履歴へコピー → 画面に合成
+// 構成: 雲（低層・中層・上層）→ 地面の影 → TAA（雲 + 履歴）→ 履歴へコピー → 画面に合成
 let composite;
 let noiseCanvas;
 let blueNoiseCanvas;
+
+// 中層と上層の高さ。低層が高くなったときは、重ならないように上へずらす
+const MID_BOTTOM = 4500;
+const MID_THICKNESS = 1200;
+const HIGH_ALT = 9000;
+const midBottom = () => Math.max(MID_BOTTOM, state.bottom + state.thickness + 400);
+const midTop = () => midBottom() + MID_THICKNESS;
+const highAlt = () => Math.max(HIGH_ALT, midTop() + 1500);
 
 function cameraUniforms() {
   return {
@@ -808,6 +984,12 @@ function cameraUniforms() {
     tanHalfFov: () => state.cam.tanHalfFov,
     cloudBottom: () => state.bottom,
     cloudTop: () => state.bottom + state.thickness,
+    midBottom,
+    midTop,
+    highAlt,
+    coverage: () => state.coverage,
+    midCoverage: () => state.midCoverage,
+    highCoverage: () => state.highCoverage,
   };
 }
 
@@ -833,7 +1015,7 @@ function createStage() {
       noiseTex: noiseCanvas,
       blueNoiseTex: blueNoiseCanvas,
       worldToEnu: worldToEnu3,
-      coverage: () => state.coverage,
+      lowType: () => state.lowType,
       densityScale: () => state.density,
       windOffset: () => state.windOffset,
       subpixelJitter: () => state.subpixelJitter,
@@ -848,7 +1030,7 @@ function createStage() {
       ...cameraUniforms(),
       noiseTex: noiseCanvas,
       worldToEnu: worldToEnu3,
-      coverage: () => state.coverage,
+      lowType: () => state.lowType,
       densityScale: () => state.density,
       windOffset: () => state.windOffset,
       shadowEnabled: () => (state.shadows ? 1.0 : 0.0),
@@ -913,6 +1095,9 @@ function bindSlider(id, key, format) {
   return input;
 }
 bindSlider("coverage", "coverage", (v) => `${Math.round(v * 100)}%`);
+bindSlider("lowType", "lowType", (v) => (v < 0.3 ? "層雲" : v < 0.65 ? "層積雲" : "積雲"));
+bindSlider("midCoverage", "midCoverage", (v) => `${Math.round(v * 100)}%`);
+bindSlider("highCoverage", "highCoverage", (v) => `${Math.round(v * 100)}%`);
 bindSlider("bottom", "bottom", (v) => `${v.toLocaleString()} m`);
 bindSlider("thickness", "thickness", (v) => `${v.toLocaleString()} m`);
 bindSlider("density", "density", (v) => v.toFixed(2));
