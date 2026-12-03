@@ -48,7 +48,7 @@
     <input id="density" type="range" min="0.1" max="3" step="0.05" value="1" /></label>
   <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）">風 <output id="windOut"></output>
     <input id="wind" type="range" min="0" max="300" step="5" value="60" /></label>
-  <label title="日本時間。夕方にすると雲が色づく">時刻 <output id="hourOut"></output>
+  <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる">時刻 <output id="hourOut"></output>
     <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
   <label title="雲を描く解像度とサンプル数。重いときは下げる">品質
     <select id="quality">
@@ -72,7 +72,8 @@ if (ION_TOKEN) Cesium.Ion.defaultAccessToken = ION_TOKEN;
 const ORIGIN = { lon: 138.7274, lat: 35.3606 };
 
 const viewer = new Cesium.Viewer("cesiumContainer", {
-  terrain: Cesium.Terrain.fromWorldTerrain(),
+  // 地形の法線も読み込むと、斜面ごとの太陽の当たり方で地面が明るくなったり暗くなったりする
+  terrain: Cesium.Terrain.fromWorldTerrain({ requestVertexNormals: true }),
   animation: false,
   timeline: false,
   geocoder: false,
@@ -83,6 +84,8 @@ const viewer = new Cesium.Viewer("cesiumContainer", {
 });
 const scene = viewer.scene;
 scene.globe.enableLighting = true;
+scene.globe.lambertDiffuseMultiplier = 1.0;  // 太陽が正面から当たる面の明るさ
+scene.globe.vertexShadowDarkness = 0.35;     // 太陽が当たらない面に残る明るさ（空からの光の分）
 scene.globe.depthTestAgainstTerrain = true;
 viewer.clock.shouldAnimate = false;
 
@@ -1114,7 +1117,37 @@ function applyHour() {
   viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(utc));
 }
 hourInput.addEventListener("input", applyHour);
+
+// 地面を照らす光の色と明るさを、太陽の高さに合わせる。
+// Cesium は地面の色に「光の色 ×（太陽の当たり方 + vertexShadowDarkness）」を掛ける。
+// 色の式は雲の段の sunColor と同じにして、雲と地面の色合いをそろえている
+const smoothstep = (a, b, x) => {
+  const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
+  return t * t * (3 - 2 * t);
+};
+const mix3 = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const NIGHT_LIGHT = [0.22, 0.26, 0.4];  // 夜は空のほのかな光だけ
+
+function sunHeight(time) {
+  const toFixed = Cesium.Transforms.computeIcrfToFixedMatrix(time)
+    ?? Cesium.Transforms.computeTemeToPseudoFixedMatrix(time);
+  const inertial = Cesium.Simon1994PlanetaryPositions.computeSunPositionInEarthInertialFrame(time);
+  const fixed = Cesium.Matrix3.multiplyByVector(toFixed, inertial, new Cesium.Cartesian3());
+  const enu = Cesium.Matrix3.multiplyByVector(worldToEnu3, fixed, new Cesium.Cartesian3());
+  return Cesium.Cartesian3.normalize(enu, enu).z;
+}
+
+function updateGroundLight() {
+  const h = sunHeight(viewer.clock.currentTime);
+  const day = smoothstep(-0.06, 0.03, h);
+  const sun = mix3([1.0, 0.42, 0.16], [1.0, 0.96, 0.9], smoothstep(0.0, 0.35, h));
+  const [r, g, b] = mix3(NIGHT_LIGHT, sun, day);
+  scene.light.color = new Cesium.Color(r, g, b, 1.0);
+  scene.light.intensity = 1.0;
+}
+hourInput.addEventListener("input", updateGroundLight);
 applyHour();
+updateGroundLight();
 
 const qualitySelect = document.getElementById("quality");
 qualitySelect.addEventListener("change", () => {
