@@ -374,6 +374,25 @@ float remap(float v, float l0, float h0, float l1, float h1) {
   return l1 + (clamp(v, l0, h0) - l0) / (h0 - l0) * (h1 - l1);
 }
 
+// 1 枚のスライスを、上下左右がつながるように読む。xy は画素単位で [0, NOISE_N)
+vec3 sliceSample(float s, vec2 xy) {
+  if (all(greaterThanEqual(xy, vec2(0.5))) && all(lessThanEqual(xy, vec2(NOISE_N - 0.5)))) {
+    return texture(noiseTex, vec2((s * NOISE_N + xy.x) / (NOISE_N * NOISE_N), xy.y / NOISE_N)).rgb;
+  }
+  // スライスの端をまたぐところは、反対側の端の画素と手で補間する
+  vec2 g = xy - 0.5;
+  vec2 i0 = floor(g);
+  vec2 f = g - i0;
+  ivec2 a = ivec2(mod(i0, NOISE_N));
+  ivec2 b = ivec2(mod(i0 + 1.0, NOISE_N));
+  int off = int(s) * int(NOISE_N);
+  vec3 c00 = texelFetch(noiseTex, ivec2(off + a.x, a.y), 0).rgb;
+  vec3 c10 = texelFetch(noiseTex, ivec2(off + b.x, a.y), 0).rgb;
+  vec3 c01 = texelFetch(noiseTex, ivec2(off + a.x, b.y), 0).rgb;
+  vec3 c11 = texelFetch(noiseTex, ivec2(off + b.x, b.y), 0).rgb;
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 // 横一列に並べた 64 枚のスライスから 3D ノイズを三線形補間で読む
 vec3 noise3(vec3 p) {
   p = fract(p);
@@ -382,10 +401,8 @@ vec3 noise3(vec3 p) {
   float f = z - z0;
   float s0 = mod(z0 + NOISE_N, NOISE_N);
   float s1 = mod(z0 + 1.0, NOISE_N);
-  vec2 xy = clamp(p.xy * NOISE_N, 0.5, NOISE_N - 0.5);
-  vec2 uv0 = vec2((s0 * NOISE_N + xy.x) / (NOISE_N * NOISE_N), xy.y / NOISE_N);
-  vec2 uv1 = vec2((s1 * NOISE_N + xy.x) / (NOISE_N * NOISE_N), xy.y / NOISE_N);
-  return mix(texture(noiseTex, uv0).rgb, texture(noiseTex, uv1).rgb, f);
+  vec2 xy = p.xy * NOISE_N;
+  return mix(sliceSample(s0, xy), sliceSample(s1, xy), f);
 }
 
 // 基準球からの高度。|q|-R を桁落ちしない形で計算する
