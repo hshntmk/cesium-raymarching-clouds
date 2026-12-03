@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    main { max-width: 640px; margin: 0 auto; padding: 32px 16px 48px; }
+    header { display: flex; align-items: center; gap: 8px; margin-bottom: 20px; }
+    h1 {
+      flex: 1;
+      margin: 0;
+      font-size: 22px;
+      font-family: "Zen Maru Gothic", "Hiragino Maru Gothic ProN", system-ui, sans-serif;
+    }
+    h2 { margin: 24px 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
+    ol { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 8px; }
+    li + li { border-top: 1px solid var(--line); }
+    li a {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      padding: 12px 14px;
+      color: var(--fg);
+      text-decoration: none;
+      font-size: 15px;
+      transition: background-color 150ms;
+    }
+    li:first-child a { border-radius: 8px 8px 0 0; }
+    li:last-child a { border-radius: 0 0 8px 8px; }
+    li a:hover { background: var(--hover); }
+    li a:active { background: var(--line); }
+    .num { width: 1.5em; color: var(--accent); font-variant-numeric: tabular-nums; font-weight: 700; }
+    .name { flex: 1; }
+    .refs { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>雲の手法デモ</h1>
+    <a class="icon-btn" href="../index.html" title="サンプル本体（CesiumJS）を開く"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z"/><path d="M2 12h20"/><path d="M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20z"/></svg></a>
+  </header>
+
+  <h2 title="雲の形を作るところ">形</h2>
+  <ol>
+    <li><a href="noise.html" title="Perlin、Worley、Perlin-Worley の 3D ノイズを断面で見る"><span class="num">1</span><span class="name">ノイズ</span><span class="refs">[1][2][3]</span></a></li>
+    <li><a href="density.html" title="天気図、高さによる形、雲量で削る処理、細部の侵食を1つずつ外して、雲の形の変化を見る"><span class="num">2</span><span class="name">雲の形の組み立て</span><span class="refs">[1]</span></a></li>
+  </ol>
+
+  <h2 title="雲の明るさを求めるところ">光</h2>
+  <ol>
+    <li><a href="lighting.html" title="位相関数、多重散乱の近似、パウダー効果、空からの光を切り替える"><span class="num">3</span><span class="name">光の計算</span><span class="refs">[1][5][6][7]</span></a></li>
+    <li><a href="integration.html" title="明るさをそのまま足す方法と、区間ごとに積分して足す方法を左右に並べる"><span class="num">4</span><span class="name">散乱の積分</span><span class="refs">[4]</span></a></li>
+    <li><a href="shadow.html" title="地面を真上から見て、雲の影がどこに落ちるかを見る"><span class="num">5</span><span class="name">地面に落ちる影</span></a></li>
+  </ol>
+
+  <h2 title="少ない計算できれいに見せるところ">ノイズを減らす</h2>
+  <ol>
+    <li><a href="sampling.html" title="サンプルの並べ方と、ホワイトノイズ・ブルーノイズでのずらし方を比べる"><span class="num">6</span><span class="name">サンプルの並べ方とずらし方</span><span class="refs">[10][11]</span></a></li>
+    <li><a href="taa.html" title="履歴、再投影、3×3 の制限、サブピクセルのずらしを1つずつ外して、TAA の効き方を見る"><span class="num">7</span><span class="name">ざらつきを抑える（TAA）</span><span class="refs">[8][9]</span></a></li>
+  </ol>
+
+  <h2 title="地球規模の座標を GPU で扱うところ">精度</h2>
+  <ol>
+    <li><a href="precision.html" title="float32 で交点や高度を求めたときの誤差を、式の形や座標の取り方で比べる"><span class="num">8</span><span class="name">float32 の精度</span><span class="refs">[12]</span></a></li>
+  </ol>
+</main>
+</body>
+</html>

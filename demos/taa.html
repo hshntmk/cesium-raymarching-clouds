@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ざらつきを抑える（TAA） | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="ドラッグで見回せます"></canvas>
+<div class="tag" id="leftTag" style="left: 25%; bottom: 16px; transform: translateX(-50%);" title="雲の計算結果をそのまま表示">TAA なし</div>
+<div class="tag" id="rightTag" style="left: 75%; bottom: 16px; transform: translateX(-50%);" title="パネルの設定で前のフレームと混ぜた結果">TAA あり</div>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>ざらつきを抑える（TAA）</h1>
+    <span class="icon-btn" title="雲を少ないサンプル数で計算し、毎フレームずらし方を変えて、前のフレームの結果と混ぜていきます。カメラと雲が動き続けている状態で、それぞれの処理を外したときに何が起きるかを見ます。&#10;&#10;履歴を混ぜないと、ブルーノイズのざらつきがそのまま毎フレーム入れ替わって、ちらつきます。&#10;&#10;再投影を外すと、カメラが回ったときに前のフレームの絵が同じ画面位置に残り、雲が尾を引きます。風の分の補正を外すと、流れていく雲の縁がにじみます。&#10;&#10;3×3 での制限 [8] は、前のフレームの色を周囲 3×3 画素の色の範囲に収める処理です。外すと、再投影がずれたところに残像が長く残ります。&#10;&#10;サブピクセルのずらしは Halton 列 [9] で、縁のギザギザを平均でならします。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label class="check" title="前のフレームの結果を混ぜる。外すと毎フレームの計算結果をそのまま出す">履歴を混ぜる
+    <input id="useHistory" type="checkbox" checked /></label>
+  <label class="check" title="カメラの動きに合わせて、前のフレームのどこを読むかを計算し直す">再投影
+    <input id="useReproject" type="checkbox" checked /></label>
+  <label class="check" title="風で雲が流れた分も、読む位置に足す">風の分の補正
+    <input id="useWind" type="checkbox" checked /></label>
+  <label class="check" title="前のフレームの色を、周囲 3×3 画素の色の範囲に収める">3×3 で範囲を制限
+    <input id="useClamp" type="checkbox" checked /></label>
+  <label class="check" title="計算する位置を毎フレーム 1 画素未満ずらす">サブピクセルのずらし
+    <input id="useSubpixel" type="checkbox" checked /></label>
+  <label title="前のフレームをどれだけ残すか。上げるほどなめらかになるが、変化への追従が遅れる">履歴の重み <output id="weightOut"></output>
+    <input id="weight" type="range" min="0.5" max="0.98" step="0.01" value="0.9" /></label>
+  <div class="group"></div>
+  <label class="check" title="左半分を TAA なしで表示する">左右で比べる
+    <input id="split" type="checkbox" /></label>
+  <label title="カメラが向きを変える速さ">カメラの回転 <output id="turnOut"></output>
+    <input id="turn" type="range" min="0" max="20" step="0.5" value="4" /></label>
+  <label title="雲が流れる速さ（実際の風より速くしてある）">風 <output id="windOut"></output>
+    <input id="wind" type="range" min="0" max="300" step="5" value="80" /></label>
+  <label title="視線1本あたりのサンプル数">ステップ数 <output id="stepsOut"></output>
+    <input id="steps" type="range" min="8" max="128" step="1" value="32" /></label>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+params.sunDir = C.sunVector(28, 215);
+params.lightSteps = 4;
+const camera = C.createLookCamera({ position: [0, 0, 700], heading: 200, pitch: 14 });
+const SCALE = 0.5;  // 雲は表示の半分の解像度で計算する
+const opt = {
+  useHistory: true, useReproject: true, useWind: true, useClamp: true, useSubpixel: true,
+  weight: 0.9, split: false, turn: 4, wind: 80,
+};
+let textures = null;
+let cloudProg = null, taaProg = null, showProg = null;
+let current = null, history = [null, null], histIndex = 0, histValid = false;
+let frameIndex = 0;
+let prev = null;  // 前のフレームのカメラと風
+
+const cloudFragment = `
+${C.CLOUD_GLSL}
+uniform float frameOffset;
+uniform vec2 subpixelJitter;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  vec3 rd = rayDir(v_uv + subpixelJitter);
+  float jitter = fract(pixelNoise(gl_FragCoord.xy, 2) + frameOffset);
+  float tAvg;
+  vec4 c = marchClouds(camPos, rd, jitter, 1, tAvg);
+  if (any(isnan(c)) || any(isinf(c))) c = vec4(0.0, 0.0, 0.0, 1.0);
+  outColor = c;   // (雲の色, 透過率)
+}`;
+
+// ../index.html の TAA と同じ処理。平らな地面に合わせて、雲の層との交点だけ書き換えている
+const taaFragment = `
+${C.CAMERA_GLSL}
+uniform float cloudBottom;
+uniform float cloudTop;
+uniform sampler2D current;
+uniform sampler2D history;
+uniform vec3 prevCamPos;
+uniform vec3 prevForward;
+uniform vec3 prevRight;
+uniform vec3 prevUp;
+uniform vec2 prevTanHalfFov;
+uniform vec3 windDelta;
+uniform float historyWeight;
+uniform int useReproject;
+uniform int useClamp;
+in vec2 v_uv;
+out vec4 outColor;
+
+bool invalid(vec4 v) { return any(isnan(v)) || any(isinf(v)); }
+
+// 雲までのおおよその距離（雲の層に入ってから少し奥）
+float proxyDistance(vec3 ro, vec3 rd) {
+  if (abs(rd.z) < 1e-6) return 50000.0;
+  float a = (cloudBottom - ro.z) / rd.z;
+  float b = (cloudTop - ro.z) / rd.z;
+  float t0 = max(min(a, b), 0.0);
+  float t1 = max(a, b);
+  if (rd.z < 0.0) t1 = min(t1, -ro.z / rd.z);
+  if (t1 <= t0) return 50000.0;
+  return t0 + 0.3 * min(t1 - t0, 8000.0);
+}
+
+void main() {
+  vec4 cur = texture(current, v_uv);
+  if (invalid(cur)) cur = vec4(0.0, 0.0, 0.0, 1.0);
+  if (historyWeight <= 0.0) { outColor = cur; return; }
+
+  vec2 prevUv = v_uv;
+  if (useReproject == 1) {
+    vec3 dir = rayDir(v_uv);
+    // 雲の模様は風で流れているので、前のフレームではその分だけ風上にあった
+    vec3 pos = camPos + dir * proxyDistance(camPos, dir) + windDelta;
+    vec3 rel = pos - prevCamPos;
+    float z = dot(rel, prevForward);
+    vec2 ndc = vec2(dot(rel, prevRight) / (z * prevTanHalfFov.x), dot(rel, prevUp) / (z * prevTanHalfFov.y));
+    prevUv = ndc * 0.5 + 0.5;
+    bool inside = z > 1e-3 && all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)));
+    if (!inside) { outColor = cur; return; }
+  }
+
+  vec4 hist = texture(history, prevUv);
+  if (invalid(hist)) hist = cur;
+  if (useClamp == 1) {
+    vec2 texel = 1.0 / vec2(textureSize(current, 0));
+    vec4 mn = cur, mx = cur;
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0) continue;
+        vec4 s = texture(current, v_uv + vec2(float(x), float(y)) * texel);
+        if (invalid(s)) s = cur;
+        mn = min(mn, s);
+        mx = max(mx, s);
+      }
+    }
+    hist = clamp(hist, mn, mx);
+  }
+  outColor = mix(cur, hist, historyWeight);
+}`;
+
+const showFragment = `
+${C.NOISE_GLSL}
+${C.CAMERA_GLSL}
+${C.SCENE_GLSL}
+uniform sampler2D clouds;
+uniform sampler2D raw;
+uniform int split;
+uniform vec2 resolution;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  if (split == 1 && abs(v_uv.x - 0.5) * resolution.x < 1.0) { outColor = vec4(0.95, 0.95, 0.95, 1.0); return; }
+  vec3 rd = rayDir(v_uv);
+  vec4 c = (split == 1 && v_uv.x < 0.5) ? texture(raw, v_uv) : texture(clouds, v_uv);
+  outColor = vec4(backgroundColor(camPos, rd) * c.a + c.rgb, 1.0);
+}`;
+
+function halton(i, base) {
+  let f = 1, r = 0;
+  while (i > 0) { f /= base; r += f * (i % base); i = Math.floor(i / base); }
+  return r;
+}
+
+function ensureTargets() {
+  const w = Math.max(1, Math.round(canvas.width * SCALE));
+  const h = Math.max(1, Math.round(canvas.height * SCALE));
+  if (current && current.width === w && current.height === h) return;
+  [current, ...history].forEach((t) => t && t.destroy());
+  current = C.createTarget(gl, floatOk, w, h);
+  history = [C.createTarget(gl, floatOk, w, h), C.createTarget(gl, floatOk, w, h)];
+  histValid = false;
+}
+
+function snapshot() {
+  const { forward, right, up } = camera.basis();
+  const t = Math.tan((camera.fovY * Math.PI) / 360);
+  return {
+    pos: [...camera.position], forward, right, up,
+    tanHalfFov: [t * (canvas.width / canvas.height), t],
+    wind: [...params.windOffset],
+  };
+}
+
+let fpsTime = 0, fpsFrames = 0;
+function frame(dt) {
+  if (!cloudProg) return;
+  C.fitCanvas(canvas, 1);
+  ensureTargets();
+  camera.heading += opt.turn * dt;
+  // 風は東向き。模様の座標を西へずらすと、雲は東へ流れる
+  params.windOffset[0] -= opt.wind * dt;
+  frameIndex++;
+  const aspect = canvas.width / canvas.height;
+
+  // 1. 雲を計算する
+  C.bindTarget(gl, current);
+  cloudProg.use();
+  C.bindCloudTextures(cloudProg, textures);
+  C.setCloudUniforms(cloudProg, params);
+  C.setCameraUniforms(cloudProg, camera, aspect);
+  const i = (frameIndex % 16) + 1;
+  const jitter = opt.useHistory && opt.useSubpixel
+    ? [(halton(i, 2) - 0.5) / current.width, (halton(i, 3) - 0.5) / current.height]
+    : [0, 0];
+  cloudProg.f("frameOffset", (frameIndex * 0.6180339887) % 1).v2("subpixelJitter", jitter);
+  cloudProg.draw();
+
+  // 2. 前のフレームと混ぜる
+  const cur = snapshot();
+  const p = prev || cur;
+  const src = history[histIndex], dst = history[1 - histIndex];
+  C.bindTarget(gl, dst);
+  taaProg.use().tex("current", current.tex).tex("history", src.tex);
+  C.setCameraUniforms(taaProg, camera, aspect);
+  taaProg.f("cloudBottom", params.cloudBottom).f("cloudTop", params.cloudTop)
+    .v3("prevCamPos", p.pos).v3("prevForward", p.forward).v3("prevRight", p.right).v3("prevUp", p.up)
+    .v2("prevTanHalfFov", p.tanHalfFov)
+    .v3("windDelta", opt.useWind ? cur.wind.map((v, k) => v - p.wind[k]) : [0, 0, 0])
+    .f("historyWeight", opt.useHistory && histValid ? opt.weight : 0)
+    .i("useReproject", opt.useReproject ? 1 : 0).i("useClamp", opt.useClamp ? 1 : 0);
+  taaProg.draw();
+  histIndex = 1 - histIndex;
+  histValid = true;
+  prev = cur;
+
+  // 3. 空と地面に重ねて表示する
+  C.bindTarget(gl, null);
+  showProg.use().tex("noiseTex", textures.noise).tex("clouds", dst.tex).tex("raw", current.tex);
+  C.setCameraUniforms(showProg, camera, aspect);
+  showProg.v3("sunDir", params.sunDir).i("split", opt.split ? 1 : 0).v2("resolution", [canvas.width, canvas.height]);
+  showProg.draw();
+
+  fpsTime += dt; fpsFrames++;
+  if (fpsTime > 0.5) {
+    C.setStatus(`${Math.round(fpsFrames / fpsTime)} fps（雲は ${current.width}×${current.height} で計算）`);
+    fpsTime = 0; fpsFrames = 0;
+  }
+}
+
+function updateTags() {
+  document.getElementById("leftTag").hidden = !opt.split;
+  document.getElementById("rightTag").hidden = !opt.split;
+}
+
+for (const id of ["useHistory", "useReproject", "useWind", "useClamp", "useSubpixel"]) {
+  C.bindCheck(id, (v) => { opt[id] = v; });
+}
+C.bindCheck("split", (v) => { opt.split = v; updateTags(); });
+C.bindRange("weight", (v) => v.toFixed(2), (v) => { opt.weight = v; });
+C.bindRange("turn", (v) => `${v}°/秒`, (v) => { opt.turn = v; });
+C.bindRange("wind", (v) => `${v} m/秒`, (v) => { opt.wind = v; });
+C.bindRange("steps", (v) => `${v}`, (v) => { params.steps = v; });
+C.attachDragLook(canvas, camera, () => {});
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  cloudProg = C.createProgram(gl, cloudFragment);
+  taaProg = C.createProgram(gl, taaFragment);
+  showProg = C.createProgram(gl, showFragment);
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>

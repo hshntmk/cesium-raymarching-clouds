@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>光の計算 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="ドラッグで見回せます"></canvas>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>光の計算</h1>
+    <span class="icon-btn" title="雲の明るさを決める処理を、1つずつ切り替えて比べます。画面はドラッグで見回せます。&#10;&#10;位相関数は、光がどの向きに散らばりやすいか。雲は太陽の方向へ強く散乱するので、太陽の近くの雲の縁が明るく光ります（Henyey-Greenstein [6]）。2つのローブ [7] にすると、太陽を背にした側も少し明るくなります。&#10;&#10;多重散乱の近似 [5] を外すと、厚い雲の内側が暗くなりすぎます。パウダー効果 [1] は、雲の縁の内側を少し暗くして立体感を出します。空からの光を外すと、日の当たらない面が真っ黒になります。&#10;&#10;静止しているあいだは何フレームも平均して、ノイズを消しています。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label title="光がどの向きに散らばりやすいか">位相関数
+    <select id="phaseMode">
+      <option value="0">等方（どの向きにも同じ）</option>
+      <option value="1">Henyey-Greenstein 1つ</option>
+      <option value="2" selected>2つのローブ</option>
+    </select></label>
+  <canvas class="plot" id="phasePlot" style="height: 96px; margin-top: 6px;" title="横軸は散乱角。左端が太陽の方を見たとき、右端が太陽を背にしたとき。縦軸は対数で、点線が等方の値"></canvas>
+  <label class="check" title="雲の中で何度も散乱した光を、減衰を弱めた項を足して近似する">多重散乱の近似
+    <input id="useMultiScatter" type="checkbox" checked /></label>
+  <label class="check" title="雲の縁の内側を少し暗くする">パウダー効果
+    <input id="usePowder" type="checkbox" checked /></label>
+  <label class="check" title="太陽以外の、空全体から来る光">空からの光
+    <input id="useAmbient" type="checkbox" checked /></label>
+  <div class="group"></div>
+  <label title="地平線からの角度">太陽の高さ <output id="sunElevationOut"></output>
+    <input id="sunElevation" type="range" min="1" max="80" step="1" value="12" /></label>
+  <label title="北から時計回りの角度">太陽の方位 <output id="sunAzimuthOut"></output>
+    <input id="sunAzimuth" type="range" min="0" max="359" step="1" value="250" /></label>
+  <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
+    <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.45" /></label>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+const sun = { elevation: 12, azimuth: 250 };
+const camera = C.createLookCamera({ position: [0, 0, 700], heading: 250, pitch: 12 });
+const acc = C.createAccumulator(gl, floatOk);
+const SCALE = 0.75;
+let textures = null;
+let prog = null;
+
+const fragment = `
+${C.CLOUD_GLSL}
+uniform float frameOffset;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  vec3 rd = rayDir(v_uv);
+  float jitter = fract(pixelNoise(gl_FragCoord.xy, 2) + frameOffset);
+  float tAvg;
+  vec4 c = marchClouds(camPos, rd, jitter, 1, tAvg);
+  outColor = vec4(backgroundColor(camPos, rd) * c.a + c.rgb, 1.0);
+}`;
+
+function drawPhasePlot() {
+  const c = document.getElementById("phasePlot");
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  c.width = W * dpr;
+  c.height = H * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const hg = (cos, g) => (1 - g * g) / Math.pow(1 + g * g - 2 * g * cos, 1.5);  // 4π を掛けた値
+  const fns = [() => 1, (cos) => hg(cos, 0.75), (cos) => 0.7 * hg(cos, 0.75) + 0.3 * hg(cos, -0.25)];
+  const lo = -1.3, hi = 1.6;
+  const yOf = (v) => H - 14 - ((Math.log10(v) - lo) / (hi - lo)) * (H - 20);
+  const style = getComputedStyle(document.documentElement);
+  ctx.strokeStyle = style.getPropertyValue("--line");
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(0, yOf(1)); ctx.lineTo(W, yOf(1)); ctx.stroke();
+  ctx.setLineDash([]);
+  fns.forEach((fn, mode) => {
+    ctx.beginPath();
+    for (let x = 0; x <= W; x++) {
+      const v = fn(Math.cos((x / W) * Math.PI));
+      x === 0 ? ctx.moveTo(x, yOf(v)) : ctx.lineTo(x, yOf(v));
+    }
+    const selected = mode === params.phaseMode;
+    ctx.strokeStyle = selected ? style.getPropertyValue("--accent") : style.getPropertyValue("--line");
+    ctx.lineWidth = selected ? 2 : 1;
+    ctx.stroke();
+  });
+  ctx.fillStyle = style.getPropertyValue("--muted");
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.fillText("太陽の方向", 0, H - 2);
+  const label = "太陽を背に";
+  ctx.fillText(label, W - ctx.measureText(label).width, H - 2);
+}
+
+function frame() {
+  if (!prog) return;
+  if (C.fitCanvas(canvas, SCALE)) acc.reset();
+  acc.resize(canvas.width, canvas.height);
+  if (acc.done) return;
+  C.bindTarget(gl, acc.frameTarget);
+  prog.use();
+  C.bindCloudTextures(prog, textures);
+  C.setCloudUniforms(prog, params);
+  C.setCameraUniforms(prog, camera, canvas.width / canvas.height);
+  prog.f("frameOffset", (acc.count * 0.6180339887) % 1);
+  prog.draw();
+  acc.present(true);
+  C.setStatus(`${acc.count} フレームを平均`);
+}
+
+const reset = () => acc.reset();
+C.bindSelect("phaseMode", (v) => { params.phaseMode = Number(v); drawPhasePlot(); reset(); });
+for (const id of ["useMultiScatter", "usePowder", "useAmbient"]) {
+  C.bindCheck(id, (v) => { params[id] = v ? 1 : 0; reset(); });
+}
+const updateSun = () => { params.sunDir = C.sunVector(sun.elevation, sun.azimuth); reset(); };
+C.bindRange("sunElevation", (v) => `${v}°`, (v) => { sun.elevation = v; updateSun(); });
+C.bindRange("sunAzimuth", (v) => `${v}°`, (v) => { sun.azimuth = v; updateSun(); });
+C.bindRange("coverage", (v) => `${Math.round(v * 100)}%`, (v) => { params.coverage = v; reset(); });
+C.attachDragLook(canvas, camera, reset);
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  prog = C.createProgram(gl, fragment);
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>

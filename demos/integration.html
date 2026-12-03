@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>散乱の積分 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="ドラッグで見回せます"></canvas>
+<div class="tag" style="left: 25%; bottom: 16px; transform: translateX(-50%);" title="サンプル点の明るさ × 消散係数 × 区間の長さ、をそのまま足す">そのまま足す</div>
+<div class="tag" style="left: 75%; bottom: 16px; transform: translateX(-50%);" title="区間の中で光が弱まっていくことを考えて、区間ごとに積分した値を足す（L += T × 明るさ × (1 − 区間の透過率)）">区間ごとに積分</div>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>散乱の積分</h1>
+    <span class="icon-btn" title="視線に沿って雲の明るさを足していく2つの方法を、左右に並べて比べます。&#10;&#10;左は、サンプル点の明るさに区間の長さを掛けてそのまま足します。区間が長いと、その区間の中で光が弱まっていく分を無視するので、ステップ数を減らしたり雲を濃くしたりすると、明るくなりすぎて白く飛びます。&#10;&#10;右は Frostbite の方法 [4] で、区間の中での減衰を解析的に積分して足します。ステップ数を変えても明るさがほとんど変わりません。サンプル本体はこちらを使っています。&#10;&#10;番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label title="視線1本あたりのサンプル数">ステップ数 <output id="stepsOut"></output>
+    <input id="steps" type="range" min="4" max="192" step="1" value="12" /></label>
+  <label title="雲の濃さ。上げるほど1区間で光が強く弱まる">濃さ <output id="densityScaleOut"></output>
+    <input id="densityScale" type="range" min="0.25" max="4" step="0.05" value="2" /></label>
+  <label title="地平線からの角度">太陽の高さ <output id="sunElevationOut"></output>
+    <input id="sunElevation" type="range" min="2" max="80" step="1" value="35" /></label>
+  <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
+    <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.5" /></label>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+const sun = { elevation: 35, azimuth: 200 };
+const camera = C.createLookCamera({ position: [0, 0, 600], heading: 20, pitch: 18 });
+const acc = C.createAccumulator(gl, floatOk);
+const SCALE = 0.75;
+let textures = null;
+let prog = null;
+
+const fragment = `
+${C.CLOUD_GLSL}
+uniform float frameOffset;
+uniform vec2 resolution;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  if (abs(v_uv.x - 0.5) * resolution.x < 1.0) {
+    outColor = vec4(0.95, 0.95, 0.95, 1.0);
+    return;
+  }
+  vec3 rd = rayDir(v_uv);
+  float jitter = fract(pixelNoise(gl_FragCoord.xy, 2) + frameOffset);
+  float tAvg;
+  vec4 c = marchClouds(camPos, rd, jitter, v_uv.x < 0.5 ? 0 : 1, tAvg);
+  outColor = vec4(backgroundColor(camPos, rd) * c.a + c.rgb, 1.0);
+}`;
+
+function frame() {
+  if (!prog) return;
+  if (C.fitCanvas(canvas, SCALE)) acc.reset();
+  acc.resize(canvas.width, canvas.height);
+  if (acc.done) return;
+  C.bindTarget(gl, acc.frameTarget);
+  prog.use();
+  C.bindCloudTextures(prog, textures);
+  C.setCloudUniforms(prog, params);
+  C.setCameraUniforms(prog, camera, canvas.width / canvas.height);
+  prog.f("frameOffset", (acc.count * 0.6180339887) % 1).v2("resolution", [canvas.width, canvas.height]);
+  prog.draw();
+  acc.present(true);
+  C.setStatus(`${acc.count} フレームを平均`);
+}
+
+const reset = () => acc.reset();
+C.bindRange("steps", (v) => `${v}`, (v) => { params.steps = v; reset(); });
+C.bindRange("densityScale", (v) => v.toFixed(2), (v) => { params.densityScale = v; reset(); });
+C.bindRange("sunElevation", (v) => `${v}°`, (v) => { sun.elevation = v; params.sunDir = C.sunVector(v, sun.azimuth); reset(); });
+C.bindRange("coverage", (v) => `${Math.round(v * 100)}%`, (v) => { params.coverage = v; reset(); });
+C.attachDragLook(canvas, camera, reset);
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  prog = C.createProgram(gl, fragment);
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>

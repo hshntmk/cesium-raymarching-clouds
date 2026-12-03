@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>float32 の精度 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    main {
+      box-sizing: border-box;
+      min-height: 100%;
+      padding: 16px 16px 16px 280px;
+      display: grid;
+      gap: 20px;
+      align-content: start;
+    }
+    figure { margin: 0; }
+    figure canvas { display: block; width: 100%; height: 300px; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
+    figcaption { margin-bottom: 6px; font-weight: 700; }
+    @media (max-width: 640px) { main { padding: 320px 12px 12px; } }
+  </style>
+</head>
+<body>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>float32 の精度</h1>
+    <span class="icon-btn" title="GPU の float32 は有効桁が約 7 桁なので、地球の半径（約 637 万 m）ほどの値は 0.5 m 刻みでしか表せません。サンプル本体で精度のために入れた 2 つの工夫で、誤差がどれだけ変わるかを比べます。float32 の計算は JavaScript の Math.fround で1演算ずつ再現しているので、GPU の値とは少し違います。&#10;&#10;上の図は、視線と雲頂の球との交点までの距離の誤差です。解の公式をそのまま使うと数 m ずれます。カメラが雲より上にあって、視線が球に接する向きに近づくと、数百 m ずれたり、交点を見失ったりします。[12] の形にすると、ほとんどの向きで cm 単位に収まります。ただし接する向きのすぐそばでは、判別式 b² − c の引き算で桁が落ちるので、この形でも誤差が残ります。&#10;&#10;下の図は、視線上の点の高度の誤差です。地球中心の座標では 0.1〜0.5 m ほどずれます。基準点を原点にした座標でも、|q| − R をそのまま引くと同じくらいずれます。&#10;&#10;どちらの誤差も雲の層の厚さ（1800 m）に比べると小さく、見た目に差が出るのは地平線すれすれの視線くらいです。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label title="地面からのカメラの高さ。雲頂は 3,300 m">カメラの高さ <output id="camAltOut"></output>
+    <input id="camAlt" type="range" min="0" max="20000" step="100" value="8000" /></label>
+  <label title="上の図の横軸の範囲">上の図の範囲
+    <select id="range">
+      <option value="near" selected>地平線のまわり（−4°〜4°）</option>
+      <option value="all">全体（−4°〜90°）</option>
+    </select></label>
+  <label title="下の図で使う視線の、水平からの角度">下の図の視線の角度 <output id="elevationOut"></output>
+    <input id="elevation" type="range" min="-10" max="90" step="0.5" value="3" /></label>
+  <div class="status" id="status"></div>
+</div>
+<main>
+  <figure>
+    <figcaption title="横軸は視線の水平からの角度、縦軸は交点までの距離の誤差（対数）。上端の印は、本当は交わるのに交点なしと判定された向き">雲頂の球との交点までの距離の誤差</figcaption>
+    <canvas id="hitPlot"></canvas>
+  </figure>
+  <figure>
+    <figcaption title="横軸はカメラからの距離、縦軸は視線上の点の高度の誤差（対数）">視線上の点の高度の誤差</figcaption>
+    <canvas id="altPlot"></canvas>
+  </figure>
+</main>
+<script type="module">
+import { bindRange, bindSelect, setStatus } from "./common.js";
+
+const f = Math.fround;
+const R = 6371000;          // 球の半径（m）
+const CLOUD_TOP = 3300;
+const LON = (138.7274 * Math.PI) / 180, LAT = (35.3606 * Math.PI) / 180;
+const deg = (d) => (d * Math.PI) / 180;
+const state = { camAlt: 8000, range: "near", elevation: 3 };
+
+// ---- 交点までの距離 ----
+// 球の中心を原点とし、カメラは (0, 0, R + h)、視線は (cos e, 0, sin e)
+
+// 倍精度で求めた基準値。いちばん近い正の解を返す。交わらなければ NaN
+// 視線の向きは float32 に丸めた値を使い、計算の途中で生じる誤差だけを比べる
+function hitReference(h, e) {
+  const b = (R + h) * f(Math.sin(e));
+  const c = (h - CLOUD_TOP) * (2 * R + h + CLOUD_TOP);
+  const disc = b * b - c;
+  if (disc < 0) return NaN;
+  const s = Math.sqrt(disc);
+  const q = -b - (b >= 0 ? s : -s);
+  return nearestPositive(q, c / q);
+}
+
+// float32 で解の公式をそのまま使う
+function hitNaive(h, e) {
+  const oz = f(f(R) + f(h));
+  const b = f(oz * f(Math.sin(e)));
+  const r = f(f(R) + f(CLOUD_TOP));
+  const c = f(f(oz * oz) - f(r * r));
+  const disc = f(f(b * b) - c);
+  if (disc < 0) return NaN;
+  const s = f(Math.sqrt(disc));
+  return nearestPositive(f(-b - s), f(-b + s));
+}
+
+// float32 で ../index.html と同じ形（c を因数分解し、q を経由する）
+function hitStable(h, e) {
+  const oz = f(f(R) + f(h));
+  const b = f(oz * f(Math.sin(e)));
+  const c = f(f(f(h) - f(CLOUD_TOP)) * f(f(f(2 * R) + f(h)) + f(CLOUD_TOP)));
+  const disc = f(f(b * b) - c);
+  if (disc < 0) return NaN;
+  const s = f(Math.sqrt(disc));
+  const q = f(-b - (b >= 0 ? s : -s));
+  return nearestPositive(q, Math.abs(q) > 1e-6 ? f(c / q) : 0);
+}
+
+function nearestPositive(a, b) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  if (lo > 0) return lo;
+  if (hi > 0) return hi;
+  return NaN;
+}
+
+// ---- 視線上の点の高度 ----
+
+const length32 = (v) => f(Math.sqrt(f(f(f(v[0] * v[0]) + f(v[1] * v[1])) + f(v[2] * v[2]))));
+
+function altitudeErrors(h, e, t) {
+  // 基準点での東・北・上の向き（地球中心の座標）
+  const up = [Math.cos(LAT) * Math.cos(LON), Math.cos(LAT) * Math.sin(LON), Math.sin(LAT)];
+  const east = [-Math.sin(LON), Math.cos(LON), 0];
+  const dirEcef = up.map((u, i) => u * Math.sin(e) + east[i] * Math.cos(e));
+  const dirEnu = [Math.cos(e), 0, Math.sin(e)];
+
+  // 基準値（倍精度）
+  const pRef = [dirEnu[0] * t, 0, h + dirEnu[2] * t];
+  const ref = Math.hypot(pRef[0], pRef[1], pRef[2] + R) - R;
+
+  // 地球中心の座標を float32 で
+  const cam = up.map((u) => f(u * (R + h)));
+  const pE = cam.map((c, i) => f(c + f(f(dirEcef[i]) * f(t))));
+  const ecef = f(length32(pE) - f(R));
+
+  // 基準点を原点にした座標を float32 で
+  const p = [f(f(dirEnu[0]) * f(t)), 0, f(f(h) + f(f(dirEnu[2]) * f(t)))];
+  const q = [p[0], p[1], f(p[2] + f(R))];
+  const enuNaive = f(length32(q) - f(R));
+  // ../index.html の altitudeOf：(|p|² + 2Rp.z) / (|q| + R)
+  const pp = f(f(f(p[0] * p[0]) + f(p[1] * p[1])) + f(p[2] * p[2]));
+  const enuStable = f(f(pp + f(f(2 * R) * p[2])) / f(length32(q) + f(R)));
+
+  return { ref, ecef: Math.abs(ecef - ref), enuNaive: Math.abs(enuNaive - ref), enuStable: Math.abs(enuStable - ref) };
+}
+
+// ---- 描画 ----
+
+const style = getComputedStyle(document.documentElement);
+const color = (name) => style.getPropertyValue(name).trim();
+const Y_MIN = -4, Y_MAX = 4;  // 1e-4 m 〜 1e4 m
+const Y_LABELS = { "-3": "1 mm", "-2": "1 cm", "-1": "10 cm", "0": "1 m", "1": "10 m", "2": "100 m", "3": "1 km", "4": "10 km" };
+const PAD = { left: 52, right: 12, top: 12, bottom: 28 };
+
+function setupCanvas(id) {
+  const c = document.getElementById(id);
+  const dpr = window.devicePixelRatio || 1;
+  const W = c.clientWidth, H = c.clientHeight;
+  c.width = W * dpr;
+  c.height = H * dpr;
+  const ctx = c.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.font = "11px system-ui, sans-serif";
+  return { ctx, W, H };
+}
+
+function frameAxes(ctx, W, H, xMin, xMax, xTicks, xFormat) {
+  const x = (v) => PAD.left + ((v - xMin) / (xMax - xMin)) * (W - PAD.left - PAD.right);
+  const y = (err) => {
+    const l = Math.log10(Math.max(err, 10 ** Y_MIN));
+    return PAD.top + (1 - (Math.min(l, Y_MAX) - Y_MIN) / (Y_MAX - Y_MIN)) * (H - PAD.top - PAD.bottom);
+  };
+  ctx.strokeStyle = color("--line");
+  ctx.fillStyle = color("--muted");
+  ctx.lineWidth = 1;
+  for (let e = Y_MIN; e <= Y_MAX; e++) {
+    const yy = Math.round(y(10 ** e)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(PAD.left, yy); ctx.lineTo(W - PAD.right, yy); ctx.stroke();
+    if (Y_LABELS[e]) ctx.fillText(Y_LABELS[e], 6, yy + 4);
+  }
+  for (const v of xTicks) {
+    const xx = Math.round(x(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(xx, PAD.top); ctx.lineTo(xx, H - PAD.bottom); ctx.stroke();
+    const label = xFormat(v);
+    ctx.fillText(label, xx - ctx.measureText(label).width / 2, H - 10);
+  }
+  return { x, y };
+}
+
+function drawLine(ctx, points, x, y, stroke, width, dash = []) {
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = width;
+  ctx.setLineDash(dash);
+  ctx.beginPath();
+  let pen = false;
+  for (const [px, err] of points) {
+    if (!Number.isFinite(err)) { pen = false; continue; }
+    pen ? ctx.lineTo(x(px), y(err)) : ctx.moveTo(x(px), y(err));
+    pen = true;
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawLegend(ctx, W, items) {
+  let xx = W - PAD.right - 8;
+  ctx.textBaseline = "middle";
+  for (const [label, stroke, width, dash] of [...items].reverse()) {
+    xx -= ctx.measureText(label).width;
+    ctx.fillStyle = color("--fg");
+    ctx.fillText(label, xx, PAD.top + 10);
+    xx -= 24;
+    ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.setLineDash(dash || []);
+    ctx.beginPath(); ctx.moveTo(xx, PAD.top + 10); ctx.lineTo(xx + 18, PAD.top + 10); ctx.stroke();
+    ctx.setLineDash([]);
+    xx -= 16;
+  }
+  ctx.textBaseline = "alphabetic";
+}
+
+function drawHitPlot() {
+  const { ctx, W, H } = setupCanvas("hitPlot");
+  const h = state.camAlt;
+  const xMin = -4, xMax = state.range === "near" ? 4 : 90;
+  const ticks = state.range === "near" ? [-4, -3, -2, -1, 0, 1, 2, 3, 4] : [-4, 0, 15, 30, 45, 60, 75, 90];
+  const { x, y } = frameAxes(ctx, W, H, xMin, xMax, ticks, (v) => `${v}°`);
+
+  // 横軸の角度。雲より上にいるときは、球に接する向きの近くに点を足す
+  const angles = [];
+  const N = 1600;
+  for (let i = 0; i <= N; i++) angles.push(xMin + ((xMax - xMin) * i) / N);
+  let tangent = null;
+  if (h > CLOUD_TOP) {
+    tangent = -Math.acos((R + CLOUD_TOP) / (R + h)) * (180 / Math.PI);
+    for (let k = 1; k <= 7; k++) angles.push(tangent - 10 ** -k);
+    angles.sort((a, b) => a - b);
+  }
+
+  const naive = [], stable = [], misses = [];
+  let worstNaive = 0, worstStable = 0;
+  for (const a of angles) {
+    if (a < xMin || a > xMax) continue;
+    const e = deg(a);
+    const ref = hitReference(h, e);
+    if (!Number.isFinite(ref)) { naive.push([a, NaN]); stable.push([a, NaN]); continue; }
+    const n = hitNaive(h, e), s = hitStable(h, e);
+    if (!Number.isFinite(n)) misses.push(a);
+    const en = Math.abs(n - ref), es = Math.abs(s - ref);
+    naive.push([a, en]); stable.push([a, es]);
+    if (Number.isFinite(en)) worstNaive = Math.max(worstNaive, en);
+    if (Number.isFinite(es)) worstStable = Math.max(worstStable, es);
+  }
+
+  if (tangent !== null && tangent >= xMin) {
+    const xx = Math.round(x(tangent)) + 0.5;
+    ctx.strokeStyle = color("--muted"); ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(xx, PAD.top); ctx.lineTo(xx, H - PAD.bottom); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color("--muted");
+    ctx.fillText("球に接する向き", xx + 4, H - PAD.bottom - 6);
+  }
+  drawLine(ctx, naive, x, y, color("--muted"), 1.5);
+  drawLine(ctx, stable, x, y, color("--accent"), 2);
+  ctx.fillStyle = color("--fg");
+  for (const a of misses) ctx.fillRect(x(a) - 1, PAD.top, 2, 8);
+  drawLegend(ctx, W, [["解の公式をそのまま", color("--muted"), 1.5], ["サンプル本体の形", color("--accent"), 2]]);
+  return { worstNaive, worstStable, misses: misses.length };
+}
+
+function drawAltPlot() {
+  const { ctx, W, H } = setupCanvas("altPlot");
+  const tMax = 100000;
+  const { x, y } = frameAxes(ctx, W, H, 0, tMax, [0, 20000, 40000, 60000, 80000, 100000], (v) => `${v / 1000} km`);
+  const e = deg(state.elevation);
+  const ecef = [], naive = [], stable = [];
+  for (let i = 0; i <= 600; i++) {
+    const t = (tMax * i) / 600;
+    const r = altitudeErrors(state.camAlt, e, t);
+    if (r.ref < -1) break;  // 地面より下
+    ecef.push([t, r.ecef]); naive.push([t, r.enuNaive]); stable.push([t, r.enuStable]);
+  }
+  drawLine(ctx, ecef, x, y, color("--muted"), 1.5);
+  drawLine(ctx, naive, x, y, color("--fg"), 1, [4, 3]);
+  drawLine(ctx, stable, x, y, color("--accent"), 2);
+  drawLegend(ctx, W, [
+    ["地球中心の座標", color("--muted"), 1.5],
+    ["基準点が原点・そのまま引く", color("--fg"), 1, [4, 3]],
+    ["サンプル本体の形", color("--accent"), 2],
+  ]);
+}
+
+const fmt = (m) => (m >= 1 ? `${m.toFixed(1)} m` : `${(m * 100).toFixed(1)} cm`);
+let pending = false;
+function draw() {
+  pending = false;
+  const r = drawHitPlot();
+  drawAltPlot();
+  const miss = r.misses ? `、交点を見失った向き ${r.misses} 個` : "";
+  setStatus(`上の図の最大誤差：そのまま ${fmt(r.worstNaive)}、本体の形 ${fmt(r.worstStable)}${miss}`);
+}
+function request() {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(draw);
+}
+
+bindRange("camAlt", (v) => `${v.toLocaleString()} m`, (v) => { state.camAlt = v; request(); });
+bindSelect("range", (v) => { state.range = v; request(); });
+bindRange("elevation", (v) => `${v}°`, (v) => { state.elevation = v; request(); });
+window.addEventListener("resize", request);
+</script>
+</body>
+</html>

@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>地面に落ちる影 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="真上から見た地面。上が北。ドラッグで動かせます"></canvas>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>地面に落ちる影</h1>
+    <span class="icon-btn" title="地面を真上から見下ろして、雲の影を確かめます。地面の各点から太陽の方へ進み、雲の層を通る区間で密度を足し合わせて、どれだけ光が届くかを求めています（ベールの法則）。&#10;&#10;雲を半透明にすると、影が雲の真下ではなく、太陽と反対の側にずれて落ちるのがわかります。太陽を低くするとずれが大きくなり、影も長く伸びます。&#10;&#10;影の中でも空からの光は届くので、真っ黒にはせず、明るさの下限を決めています。サンプル本体は 35% です。本体では計算を軽くするため、影には細かいノイズを入れていません。入れると影の縁が少し細かくなります。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label class="check" title="地面に雲の影を落とす">雲の影
+    <input id="shadowOn" type="checkbox" checked /></label>
+  <label class="check" title="影の計算にも、雲の縁を削る細かいノイズを使う">影に細部を入れる
+    <input id="shadowDetail" type="checkbox" /></label>
+  <label title="太陽へ向かう線1本あたりのサンプル数。サンプル本体は 16">影のステップ数 <output id="shadowStepsOut"></output>
+    <input id="shadowSteps" type="range" min="2" max="64" step="1" value="16" /></label>
+  <label title="光がまったく届かないところの明るさ。空からの光の分">影の中の明るさ <output id="shadowMinOut"></output>
+    <input id="shadowMin" type="range" min="0" max="1" step="0.01" value="0.35" /></label>
+  <label title="雲そのものの見せ方">雲の表示
+    <select id="cloudMode">
+      <option value="0">そのまま</option>
+      <option value="1" selected>半透明</option>
+      <option value="2">隠す</option>
+    </select></label>
+  <div class="group"></div>
+  <label title="地平線からの角度">太陽の高さ <output id="sunElevationOut"></output>
+    <input id="sunElevation" type="range" min="2" max="90" step="1" value="45" /></label>
+  <label title="北から時計回りの角度">太陽の方位 <output id="sunAzimuthOut"></output>
+    <input id="sunAzimuth" type="range" min="0" max="359" step="1" value="200" /></label>
+  <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
+    <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.3" /></label>
+  <label title="雲が東へ流れる速さ（実際の風より速くしてある）">風 <output id="windOut"></output>
+    <input id="wind" type="range" min="0" max="300" step="5" value="0" /></label>
+  <label title="画面の横幅が地上の何 km にあたるか">表示する幅 <output id="viewWidthOut"></output>
+    <input id="viewWidth" type="range" min="5" max="80" step="1" value="25" /></label>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+params.steps = 32;
+params.spacing = 0;
+params.lightSteps = 4;
+const sun = { elevation: 45, azimuth: 200 };
+const view = {
+  shadowOn: 1, shadowDetail: 0, shadowSteps: 16, shadowMin: 0.35, cloudMode: 1,
+  wind: 0, viewWidth: 25000, center: [0, 0],
+};
+const acc = C.createAccumulator(gl, floatOk);
+const SCALE = 0.75;
+let textures = null;
+let prog = null;
+let frameIndex = 0;
+
+const fragment = `
+${C.CLOUD_GLSL}
+uniform vec2 resolution;
+uniform float viewWidth;
+uniform vec2 center;
+uniform int shadowOn;
+uniform int shadowDetail;
+uniform int shadowSteps;
+uniform float shadowMin;
+uniform int cloudMode;   // 0: そのまま, 1: 半透明, 2: 隠す
+uniform float frameOffset;
+in vec2 v_uv;
+out vec4 outColor;
+
+// ../index.html の影の処理と同じ。地面の点 p から太陽の方へ雲の層を通る区間で密度を足す
+float groundLight(vec3 p) {
+  if (sunDir.z < -0.02) return 1.0;  // 日が沈んでいる
+  float t0, t1;
+  if (!slabSegment(p, sunDir, t0, t1)) return 1.0;
+  t1 = min(t1, t0 + 30000.0);
+  float dt = (t1 - t0) / float(shadowSteps);
+  float od = 0.0;
+  for (int i = 0; i < 64; i++) {
+    if (i >= shadowSteps) break;
+    vec3 sp = p + sunDir * (t0 + (float(i) + 0.5) * dt);
+    od += cloudDensity(sp, shadowDetail == 1) * dt;
+  }
+  float trans = exp(-od * SIGMA * 0.5);
+  // 影の中でも空からの光は届くので、真っ黒にはしない。日が低いときは影を弱める
+  float strength = smoothstep(-0.02, 0.1, sunDir.z);
+  return mix(1.0, mix(shadowMin, 1.0, trans), strength);
+}
+
+void main() {
+  float px = viewWidth / resolution.x;
+  vec2 xy = center + (v_uv - 0.5) * resolution * px;
+  vec3 g = vec3(xy, 0.0);
+  float lit = shadowOn == 1 ? groundLight(g) : 1.0;
+  vec3 col = (groundColor(g) * 2.2 + 0.06) * lit;  // 影が見やすいよう、地面を明るめにしている
+
+  if (cloudMode != 2) {
+    // 真上から見下ろした雲
+    float jitter = fract(pixelNoise(gl_FragCoord.xy, 2) + frameOffset);
+    float tAvg;
+    vec4 c = marchClouds(vec3(xy, cloudTop + 10.0), vec3(0.0, 0.0, -1.0), jitter, 1, tAvg);
+    if (cloudMode == 1) c = mix(vec4(0.0, 0.0, 0.0, 1.0), c, 0.3);
+    col = col * c.a + c.rgb;
+  }
+  outColor = vec4(col, 1.0);
+}`;
+
+function frame(dt) {
+  if (!prog) return;
+  if (C.fitCanvas(canvas, SCALE)) acc.reset();
+  acc.resize(canvas.width, canvas.height);
+  const moving = view.wind > 0;
+  if (moving) params.windOffset[0] -= view.wind * dt;
+  else if (acc.done) return;
+  frameIndex++;
+  C.bindTarget(gl, acc.frameTarget);
+  prog.use();
+  C.bindCloudTextures(prog, textures);
+  C.setCloudUniforms(prog, params);
+  prog.v2("resolution", [canvas.width, canvas.height]).f("viewWidth", view.viewWidth).v2("center", view.center)
+    .i("shadowOn", view.shadowOn).i("shadowDetail", view.shadowDetail).i("shadowSteps", view.shadowSteps)
+    .f("shadowMin", view.shadowMin).i("cloudMode", view.cloudMode)
+    .f("frameOffset", (frameIndex * 0.6180339887) % 1);
+  prog.draw();
+  acc.present(!moving);
+  C.setStatus(moving ? "" : `${acc.count} フレームを平均`);
+}
+
+const reset = () => acc.reset();
+C.bindCheck("shadowOn", (v) => { view.shadowOn = v ? 1 : 0; reset(); });
+C.bindCheck("shadowDetail", (v) => { view.shadowDetail = v ? 1 : 0; reset(); });
+C.bindRange("shadowSteps", (v) => `${v}`, (v) => { view.shadowSteps = v; reset(); });
+C.bindRange("shadowMin", (v) => `${Math.round(v * 100)}%`, (v) => { view.shadowMin = v; reset(); });
+C.bindSelect("cloudMode", (v) => { view.cloudMode = Number(v); reset(); });
+const updateSun = () => { params.sunDir = C.sunVector(sun.elevation, sun.azimuth); reset(); };
+C.bindRange("sunElevation", (v) => `${v}°`, (v) => { sun.elevation = v; updateSun(); });
+C.bindRange("sunAzimuth", (v) => `${v}°`, (v) => { sun.azimuth = v; updateSun(); });
+C.bindRange("coverage", (v) => `${Math.round(v * 100)}%`, (v) => { params.coverage = v; reset(); });
+C.bindRange("wind", (v) => `${v} m/秒`, (v) => { view.wind = v; reset(); });
+C.bindRange("viewWidth", (v) => `${v} km`, (v) => { view.viewWidth = v * 1000; reset(); });
+
+// ドラッグで地図のように動かす
+let last = null;
+canvas.addEventListener("pointerdown", (e) => { last = [e.clientX, e.clientY]; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointermove", (e) => {
+  if (!last) return;
+  const m = view.viewWidth / canvas.clientWidth;
+  view.center[0] -= (e.clientX - last[0]) * m;
+  view.center[1] += (e.clientY - last[1]) * m;
+  last = [e.clientX, e.clientY];
+  reset();
+});
+const end = () => { last = null; };
+canvas.addEventListener("pointerup", end);
+canvas.addEventListener("pointercancel", end);
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  prog = C.createProgram(gl, fragment);
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>

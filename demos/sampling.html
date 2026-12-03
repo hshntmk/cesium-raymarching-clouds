@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>サンプルの並べ方とずらし方 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="ドラッグで見回せます"></canvas>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>サンプルの並べ方とずらし方</h1>
+    <span class="icon-btn" title="視線に沿って雲を調べる点（サンプル）の置き方を比べます。ステップ数をわざと少なくしてあるので、違いがはっきり出ます。&#10;&#10;ずらしを「なし」にすると、どの画素も同じ距離で調べるので、等高線のような縞が出ます。ホワイトノイズでずらすと縞は消えますが、粒が不規則に固まります。ブルーノイズ [10] は近い画素どうしで値が偏らないので、粒が細かく均一になります。&#10;&#10;「重ねる」をオンにすると、フレームを平均していきます。フレームごとのずらしを黄金比 [11] にすると、毎回ランダムにするより早くきれいになります。ずらしが「なし」のままでは、何フレーム重ねても縞は消えません。&#10;&#10;並べ方を「2乗」にすると、カメラの近くを細かく、遠くを粗く調べます。&#10;&#10;番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label title="視線1本あたりのサンプル数">ステップ数 <output id="stepsOut"></output>
+    <input id="steps" type="range" min="4" max="128" step="1" value="16" /></label>
+  <label title="サンプルを視線に沿ってどう並べるか">並べ方
+    <select id="spacing">
+      <option value="0">等間隔</option>
+      <option value="1" selected>2乗（近くを細かく）</option>
+    </select></label>
+  <label title="画素ごとに、最初のサンプルの位置をどれだけずらすか">画素ごとのずらし
+    <select id="pixelMode">
+      <option value="0">なし</option>
+      <option value="1">ホワイトノイズ</option>
+      <option value="2" selected>ブルーノイズ</option>
+    </select></label>
+  <label title="フレームごとに、ずらしの量全体をどれだけ動かすか">フレームごとのずらし
+    <select id="frameMode">
+      <option value="0">なし</option>
+      <option value="1">毎回ランダム</option>
+      <option value="2" selected>黄金比ずつ</option>
+    </select></label>
+  <label class="check" title="フレームを平均していく。カメラを動かすとやり直す"><span>重ねる <output id="countOut"></output></span>
+    <input id="accumulate" type="checkbox" /></label>
+  <div class="thumbs">
+    <figure title="値がそれぞれ無関係なノイズ。同じような値が近くに固まることがある"><canvas id="whiteThumb" width="64" height="64"></canvas>ホワイトノイズ</figure>
+    <figure title="近い画素どうしで値が偏らないように並べたノイズ"><canvas id="blueThumb" width="64" height="64"></canvas>ブルーノイズ</figure>
+  </div>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+params.sunDir = C.sunVector(25, 230);
+const camera = C.createLookCamera({ position: [0, 0, 700], heading: 230, pitch: 14 });
+const acc = C.createAccumulator(gl, floatOk, 512);
+const SCALE = 0.75;
+const view = { pixelMode: 2, frameMode: 2, accumulate: false };
+let textures = null;
+let prog = null;
+let frameCount = 0;
+let dirty = true;
+
+const fragment = `
+${C.CLOUD_GLSL}
+uniform float frameOffset;
+uniform int pixelMode;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  vec3 rd = rayDir(v_uv);
+  float jitter = fract(pixelNoise(gl_FragCoord.xy, pixelMode) + frameOffset);
+  float tAvg;
+  vec4 c = marchClouds(camPos, rd, jitter, 1, tAvg);
+  outColor = vec4(backgroundColor(camPos, rd) * c.a + c.rgb, 1.0);
+}`;
+
+function frameOffset() {
+  if (view.frameMode === 1) return Math.random();
+  if (view.frameMode === 2) return ((view.accumulate ? acc.count : frameCount) * 0.6180339887) % 1;
+  return 0;
+}
+
+function frame() {
+  if (!prog) return;
+  if (C.fitCanvas(canvas, SCALE)) { acc.reset(); dirty = true; }
+  acc.resize(canvas.width, canvas.height);
+  // 何も変わらず、フレームごとのずらしもないなら描き直さない
+  const animating = view.frameMode !== 0;
+  if (view.accumulate ? acc.done : (!animating && !dirty)) return;
+  dirty = false;
+  frameCount++;
+  C.bindTarget(gl, acc.frameTarget);
+  prog.use();
+  C.bindCloudTextures(prog, textures);
+  C.setCloudUniforms(prog, params);
+  C.setCameraUniforms(prog, camera, canvas.width / canvas.height);
+  prog.f("frameOffset", frameOffset()).i("pixelMode", view.pixelMode);
+  prog.draw();
+  acc.present(view.accumulate);
+  document.getElementById("countOut").textContent = view.accumulate ? `${acc.count} フレーム` : "";
+}
+
+function drawThumb(id, data) {
+  const ctx = document.getElementById(id).getContext("2d");
+  const img = ctx.createImageData(64, 64);
+  for (let i = 0; i < data.length; i++) {
+    img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = data[i];
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+const reset = () => { acc.reset(); dirty = true; };
+C.bindRange("steps", (v) => `${v}`, (v) => { params.steps = v; reset(); });
+C.bindSelect("spacing", (v) => { params.spacing = Number(v); reset(); });
+C.bindSelect("pixelMode", (v) => { view.pixelMode = Number(v); reset(); });
+C.bindSelect("frameMode", (v) => { view.frameMode = Number(v); reset(); });
+C.bindCheck("accumulate", (v) => { view.accumulate = v; reset(); });
+C.attachDragLook(canvas, camera, reset);
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  drawThumb("whiteThumb", C.buildWhiteNoise());
+  drawThumb("blueThumb", C.buildBlueNoise());
+  prog = C.createProgram(gl, fragment);
+  C.setStatus("");
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>
