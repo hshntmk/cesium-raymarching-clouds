@@ -4,6 +4,8 @@ CesiumJS の後処理（PostProcessStage）でレイマーチングして体積�
 
 CesiumJS 標準の `CloudCollection` はビルボードで雲を描くので、雲の中を飛んだり真上から見下ろしたりすると板であることがわかります。このサンプルは、視線ごとに雲の層の中を進んで密度と光を足し合わせる方式で、その制約をなくしています。
 
+ブラウザで動いているものを https://hshntmk.github.io/cesium-raymarching-clouds/ で見られます。手法ごとのデモは https://hshntmk.github.io/cesium-raymarching-clouds/demos/ にあります。
+
 ## 動かし方
 
 `index.html` 1枚で動きます。CesiumJS 1.148.0 は jsDelivr から読み込みます。ビルドもインストールも不要ですが、ローカルサーバーから開く必要があります。
@@ -95,20 +97,20 @@ TAA で前フレームの値を今フレームの周囲 3×3 画素の最小値�
 
 ## 手法ごとのデモ
 
-`demos/` に、上の手法を1つずつ切り替えて効果を確かめるページを置いています。サーバーを起動したまま http://localhost:5173/demos/ を開きます。
+`demos/` に、上の手法を1つずつ切り替えて効果を確かめるページを置いています。https://hshntmk.github.io/cesium-raymarching-clouds/demos/ で開けます。手元で動かすときは、サーバーを起動したまま http://localhost:5173/demos/ を開きます。
 
 デモでは Cesium を使わず、WebGL2 で平らな地面の上に雲の層を置いて描いています。ノイズの作り方と、密度や光の計算は `index.html` と同じです。
 
 | ページ | 切り替えられるもの |
 |---|---|
-| `noise.html` | Perlin、Worley、Perlin-Worley、細部用 Worley の断面 |
-| `density.html` | 天気図、高さによる形、雲量で削る処理、細部の侵食 |
-| `lighting.html` | 位相関数（等方、HG 1つ、2つのローブ）、多重散乱の近似、パウダー効果、空からの光 |
-| `integration.html` | 明るさをそのまま足す方法と、区間ごとに積分する方法（左右に並べて表示） |
-| `shadow.html` | 地面の影、影の計算に細部を入れるか、影の中の明るさ、影のステップ数 |
-| `sampling.html` | サンプルの並べ方、画素ごとのずらし（なし、ホワイトノイズ、ブルーノイズ）、フレームごとのずらし |
-| `taa.html` | 履歴、再投影、風の分の補正、3×3 の制限、サブピクセルのずらし、履歴の重み |
-| `precision.html` | 交点と高度を float32 で求めたときの誤差のグラフ |
+| [`noise.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/noise.html) | Perlin、Worley、Perlin-Worley、細部用 Worley の断面 |
+| [`density.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/density.html) | 天気図、高さによる形、雲量で削る処理、細部の侵食 |
+| [`lighting.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/lighting.html) | 位相関数（等方、HG 1つ、2つのローブ）、多重散乱の近似、パウダー効果、空からの光 |
+| [`integration.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/integration.html) | 明るさをそのまま足す方法と、区間ごとに積分する方法（左右に並べて表示） |
+| [`shadow.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/shadow.html) | 地面の影、影の計算に細部を入れるか、影の中の明るさ、影のステップ数 |
+| [`sampling.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/sampling.html) | サンプルの並べ方、画素ごとのずらし（なし、ホワイトノイズ、ブルーノイズ）、フレームごとのずらし |
+| [`taa.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/taa.html) | 履歴、再投影、風の分の補正、3×3 の制限、サブピクセルのずらし、履歴の重み |
+| [`precision.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/precision.html) | 交点と高度を float32 で求めたときの誤差のグラフ |
 
 `precision.html` は GPU で計算せず、JavaScript の `Math.fround` で float32 の演算を1つずつ再現しています。そのため GPU の値とは少し違います。
 
