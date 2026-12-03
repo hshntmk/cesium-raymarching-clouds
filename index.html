@@ -49,6 +49,8 @@
     </select></label>
   <label class="check" title="前のフレームの結果を重ねて、ざらつきを減らす（TAA）">ざらつきを抑える
     <input id="taa" type="checkbox" checked /></label>
+  <label class="check" title="太陽の光をさえぎる雲の影を地面に落とす">雲の影
+    <input id="shadows" type="checkbox" checked /></label>
   <div id="status">雲のノイズを作っています…</div>
 </div>
 <script>
@@ -327,18 +329,18 @@ float sceneDistance(vec2 uv, vec3 dir) {
   return zDist / max(dot(dir, camForward), 1e-4);
 }
 
-// 視線が雲の層を通る区間 [tStart, tEnd]。地形や建物で手前に打ち切る
-bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
-  vec3 o = camPos + vec3(0.0, 0.0, radius);
+// 高度 alt の点 p から dir 方向に進んだとき、雲の層を通る区間 [tStart, tEnd]
+bool shellSegment(vec3 p, float alt, vec3 dir, out float tStart, out float tEnd) {
+  vec3 o = p + vec3(0.0, 0.0, radius);
   float b = dot(o, dir);
-  float cB = (camAlt - cloudBottom) * (2.0 * radius + camAlt + cloudBottom);
-  float cT = (camAlt - cloudTop) * (2.0 * radius + camAlt + cloudTop);
+  float cB = (alt - cloudBottom) * (2.0 * radius + alt + cloudBottom);
+  float cT = (alt - cloudTop) * (2.0 * radius + alt + cloudTop);
   float b0, b1, t0, t1;
   bool hitB = sphereHit(b, cB, b0, b1);
   bool hitT = sphereHit(b, cT, t0, t1);
-  if (camAlt < cloudBottom) {
+  if (alt < cloudBottom) {
     tStart = b1; tEnd = t1;
-  } else if (camAlt > cloudTop) {
+  } else if (alt > cloudTop) {
     if (!hitT || t1 < 0.0) return false;
     tStart = max(t0, 0.0);
     tEnd = (hitB && b0 > 0.0) ? b0 : t1;
@@ -346,28 +348,25 @@ bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
     tStart = 0.0;
     tEnd = (hitB && b0 > 0.0) ? b0 : t1;
   }
+  return tEnd > tStart;
+}
+
+// 視線が雲の層を通る区間。地形や建物で手前に打ち切る
+bool cloudSegment(vec3 dir, vec2 uv, out float tStart, out float tEnd) {
+  if (!shellSegment(camPos, camAlt, dir, tStart, tEnd)) return false;
   tEnd = min(tEnd, sceneDistance(uv, dir));
   tEnd = min(tEnd, tStart + MAX_MARCH);
   return tEnd > tStart;
 }
 `;
 
-function cloudShader(steps, lightSteps) {
-  return /* glsl */ `
-#define STEPS ${steps}
-#define LIGHT_STEPS ${lightSteps}
-${COMMON_GLSL}
+// 雲の密度（雲の段と地面の影の段で使う）
+const DENSITY_GLSL = /* glsl */ `
 uniform sampler2D noiseTex;
 uniform mat3 worldToEnu;
 uniform float coverage;
 uniform float densityScale;
 uniform vec3 windOffset;
-uniform vec2 subpixelJitter;  // フレームごとのサブピクセルのずれ（uv 単位）
-uniform float frameJitter;    // フレームごとのサンプル位置のずれ [0,1)
-uniform sampler2D blueNoiseTex;
-
-const float BLUE_NOISE_SIZE = 64.0;
-
 const float NOISE_N = 64.0;
 const float PI = 3.14159265;
 
@@ -428,6 +427,19 @@ float cloudDensity(vec3 p, bool detail) {
   }
   return max(base, 0.0) * densityScale;
 }
+`;
+
+function cloudShader(steps, lightSteps) {
+  return /* glsl */ `
+#define STEPS ${steps}
+#define LIGHT_STEPS ${lightSteps}
+${COMMON_GLSL}
+${DENSITY_GLSL}
+uniform vec2 subpixelJitter;  // フレームごとのサブピクセルのずれ（uv 単位）
+uniform float frameJitter;    // フレームごとのサンプル位置のずれ [0,1)
+uniform sampler2D blueNoiseTex;
+
+const float BLUE_NOISE_SIZE = 64.0;
 
 float hg(float c, float g) {
   float g2 = g * g;
@@ -589,6 +601,47 @@ void main() {
 }
 `;
 
+// 地面に落ちる雲の影。地面の点から太陽に向かって雲の層を通り、雲の厚さを足し合わせる。
+// 細部の侵食は省くので、影の輪郭は雲よりやわらかくなる
+const SHADOW_STEPS = 16;
+const shadowShader = /* glsl */ `
+#define SHADOW_STEPS ${SHADOW_STEPS}
+${COMMON_GLSL}
+${DENSITY_GLSL}
+uniform float shadowEnabled;
+
+void main() {
+  vec2 uv = v_textureCoordinates;
+  out_FragColor = vec4(1.0);
+  if (shadowEnabled < 0.5) return;
+
+  vec3 dir = rayDir(uv);
+  float dist = sceneDistance(uv, dir);
+  if (dist > 1e11) return;  // 空
+
+  vec3 sunDir = normalize(worldToEnu * czm_sunDirectionWC);
+  if (sunDir.z < -0.02) return;  // 日が沈んでいる
+
+  vec3 p = camPos + dir * dist;
+  float tStart, tEnd;
+  if (!shellSegment(p, altitudeOf(p), sunDir, tStart, tEnd)) return;
+  tEnd = min(tEnd, tStart + 30000.0);
+
+  float dt = (tEnd - tStart) / float(SHADOW_STEPS);
+  float od = 0.0;
+  for (int i = 0; i < SHADOW_STEPS; i++) {
+    vec3 sp = p + sunDir * (tStart + (float(i) + 0.5) * dt);
+    od += cloudDensity(sp, false) * dt;
+  }
+  float trans = exp(-od * 0.035 * 0.5);
+  // 影の中でも空からの光は届くので、真っ黒にはしない。日が低いときは影を弱める
+  float strength = smoothstep(-0.02, 0.1, sunDir.z);
+  float lit = mix(1.0, mix(0.35, 1.0, trans), strength);
+  if (isnan(lit)) lit = 1.0;
+  out_FragColor = vec4(lit, lit, lit, 1.0);
+}
+`;
+
 const copyShader = /* glsl */ `
 uniform sampler2D sourceTexture;
 in vec2 v_textureCoordinates;
@@ -600,11 +653,13 @@ void main() {
 const compositeShader = /* glsl */ `
 uniform sampler2D colorTexture;
 uniform sampler2D cloudTexture;
+uniform sampler2D shadowTexture;
 in vec2 v_textureCoordinates;
 void main() {
   vec4 scene = texture(colorTexture, v_textureCoordinates);
   vec4 cloud = texture(cloudTexture, v_textureCoordinates);
-  out_FragColor = vec4(scene.rgb * cloud.a + cloud.rgb, scene.a);
+  float shadow = texture(shadowTexture, v_textureCoordinates).r;
+  out_FragColor = vec4(scene.rgb * shadow * cloud.a + cloud.rgb, scene.a);
 }
 `;
 
@@ -657,6 +712,7 @@ const state = {
   coverage: 0.55, bottom: 1500, thickness: 1800, density: 1, wind: 60,
   quality: "mid",
   taa: true,
+  shadows: true,
   frame: 0,
   historyFrames: 0,   // 履歴が何フレーム分たまっているか。0 から数え直すと履歴を捨てる
   bufferWidth: 0,
@@ -719,7 +775,7 @@ scene.preRender.addEventListener(() => {
 });
 
 // ===== ステージを作る =====
-// 構成: 雲 → TAA（雲 + 履歴）→ 履歴へコピー → 画面に合成
+// 構成: 雲 → 地面の影 → TAA（雲 + 履歴）→ 履歴へコピー → 画面に合成
 let composite;
 let noiseCanvas;
 let blueNoiseCanvas;
@@ -767,6 +823,20 @@ function createStage() {
       frameJitter: () => state.frameJitter,
     },
   });
+  const shadowStage = new Cesium.PostProcessStage({
+    name: `cloudShadow_${id}`,
+    fragmentShader: shadowShader,
+    textureScale: q.scale,
+    uniforms: {
+      ...cameraUniforms(),
+      noiseTex: noiseCanvas,
+      worldToEnu: worldToEnu3,
+      coverage: () => state.coverage,
+      densityScale: () => state.density,
+      windOffset: () => state.windOffset,
+      shadowEnabled: () => (state.shadows ? 1.0 : 0.0),
+    },
+  });
   const historyName = `cloudHistory_${id}`;
   const taaStage = new Cesium.PostProcessStage({
     name: `cloudTaa_${id}`,
@@ -801,11 +871,11 @@ function createStage() {
   const compositeStage = new Cesium.PostProcessStage({
     name: `cloudComposite_${id}`,
     fragmentShader: compositeShader,
-    uniforms: { cloudTexture: taaStage.name },
+    uniforms: { cloudTexture: taaStage.name, shadowTexture: shadowStage.name },
   });
   composite = scene.postProcessStages.add(
     new Cesium.PostProcessStageComposite({
-      stages: [cloudStage, taaStage, historyStage, compositeStage],
+      stages: [cloudStage, shadowStage, taaStage, historyStage, compositeStage],
       inputPreviousStageTexture: false,
     }),
   );
@@ -848,6 +918,11 @@ const qualitySelect = document.getElementById("quality");
 qualitySelect.addEventListener("change", () => {
   state.quality = qualitySelect.value;
   createStage();
+});
+
+const shadowsInput = document.getElementById("shadows");
+shadowsInput.addEventListener("change", () => {
+  state.shadows = shadowsInput.checked;
 });
 
 const taaInput = document.getElementById("taa");
