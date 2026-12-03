@@ -14,9 +14,9 @@
   <header>
     <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
     <h1>雲の形の組み立て</h1>
-    <span class="icon-btn" title="雲の密度を、光の計算をせずに白黒で表示します。上は縦の断面、下は水平の断面です。&#10;&#10;Perlin-Worley ノイズのままだと、空がほぼ一面に埋まります。そこへ [1] の手順で、天気図（広い範囲での雲の出やすさ）、高さによる形（下は平ら、上は丸く）、雲量に応じて薄いところを削る処理、細かいノイズによる縁の侵食を順に重ねます。&#10;&#10;チェックを1つずつ外すと、それぞれが形にどう効いているかがわかります。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+    <span class="icon-btn" title="雲の密度を、光の計算をせずに白黒で表示します。上は縦の断面、下は水平の断面です。&#10;&#10;Perlin-Worley ノイズのままだと、空がほぼ一面に埋まります。そこへ [1] の手順で、天気図（広い範囲での雲の出やすさ）、高さによる形（下は平ら、上は丸く）、雲量に応じて薄いところを削る処理、細かいノイズによる縁の侵食を順に重ねます。&#10;&#10;チェックを1つずつ外すと、それぞれが形にどう効いているかがわかります。「低層の形」を動かすと、縦の断面で雲の高さが変わります。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
   </header>
-  <label class="check" title="70 km 規模のノイズで、場所ごとに雲量を 0.55〜1.45 倍に変える">天気図
+  <label class="check" title="70 km 規模のノイズで、場所ごとに雲量を 0.55〜1.45 倍に変え、雲の形も少しずらす">天気図
     <input id="useWeather" type="checkbox" checked /></label>
   <label class="check" title="雲の層の中での高さに応じて密度を変え、下を平らに、上を丸くする">高さによる形
     <input id="useProfile" type="checkbox" checked /></label>
@@ -27,6 +27,8 @@
   <div class="group"></div>
   <label title="空のうち雲が占める割合">雲量 <output id="coverageOut"></output>
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.5" /></label>
+  <label title="高さによる形を決める雲の種類。左ほど層の下のほうに平たく広がる層雲、右ほど上のほうまで盛り上がる積雲。天気図がオンのときは場所ごとに少しずつずれる">低層の形 <output id="lowTypeOut"></output>
+    <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
   <label title="下の図で切る高さ">水平の断面の高さ <output id="planeAltOut"></output>
     <input id="planeAlt" type="range" min="1500" max="3300" step="10" value="1900" /></label>
   <label title="図の横幅">表示する幅 <output id="viewWidthOut"></output>
@@ -98,6 +100,7 @@ for (const id of ["useWeather", "useProfile", "useCoverageRemap", "useDetail"]) 
   C.bindCheck(id, (v) => { params[id] = v ? 1 : 0; mark(); });
 }
 C.bindRange("coverage", (v) => `${Math.round(v * 100)}%`, (v) => { params.coverage = v; mark(); });
+C.bindRange("lowType", (v) => (v < 0.3 ? "層雲" : v < 0.65 ? "層積雲" : "積雲"), (v) => { params.lowType = v; mark(); });
 C.bindRange("planeAlt", (v) => `${v.toLocaleString()} m`, (v) => { view.planeAlt = v; mark(); });
 C.bindRange("viewWidth", (v) => `${v} km`, (v) => { view.viewWidth = v * 1000; mark(); });
 window.addEventListener("resize", mark);

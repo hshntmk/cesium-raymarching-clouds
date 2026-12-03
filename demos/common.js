@@ -431,6 +431,9 @@ export function sunVector(elevation, azimuth) {
 export function defaultCloudParams() {
   return {
     cloudBottom: 1500, cloudTop: 3300, coverage: 0.5, densityScale: 1, windOffset: [0, 0, 0],
+    lowType: 0.8,  // 低層の形。0: 層雲, 0.5: 層積雲, 1: 積雲
+    // 中層（高積雲）と上層（巻雲）。雲量 0 のときは計算しない
+    midBottom: 4500, midTop: 5700, midCoverage: 0, highAlt: 9000, highCoverage: 0,
     useWeather: 1, useProfile: 1, useCoverageRemap: 1, useDetail: 1,
     steps: 96, lightSteps: 5, phaseMode: 2, useMultiScatter: 1, usePowder: 1, useAmbient: 1, spacing: 1,
     sunDir: sunVector(30, 200),
@@ -440,6 +443,8 @@ export function defaultCloudParams() {
 export function setCloudUniforms(prog, p) {
   prog.f("cloudBottom", p.cloudBottom).f("cloudTop", p.cloudTop)
     .f("coverage", p.coverage).f("densityScale", p.densityScale).v3("windOffset", p.windOffset)
+    .f("lowType", p.lowType).f("midBottom", p.midBottom).f("midTop", p.midTop).f("midCoverage", p.midCoverage)
+    .f("highAlt", p.highAlt).f("highCoverage", p.highCoverage)
     .f("useWeather", p.useWeather).f("useProfile", p.useProfile)
     .f("useCoverageRemap", p.useCoverageRemap).f("useDetail", p.useDetail)
     .i("steps", p.steps).i("lightSteps", p.lightSteps).i("phaseMode", p.phaseMode)
@@ -508,27 +513,41 @@ uniform float cloudTop;
 uniform float coverage;
 uniform float densityScale;
 uniform vec3 windOffset;
+uniform float lowType;
+uniform float midBottom;
+uniform float midTop;
+uniform float midCoverage;
+uniform float highAlt;
+uniform float highCoverage;
 uniform float useWeather;
 uniform float useProfile;
 uniform float useCoverageRemap;
 uniform float useDetail;
 
+const float CIRRUS_DEPTH = 0.3;  // 巻雲の濃さ（真上を見たときの光学的厚さの最大値）
+
 float heightFraction(float alt) {
   return clamp((alt - cloudBottom) / (cloudTop - cloudBottom), 0.0, 1.0);
 }
 
-float cloudDensity(vec3 p, bool detail) {
+// 低層の雲（層雲〜積雲）
+float lowDensity(vec3 p, bool detail) {
   float alt = p.z;
   if (alt < cloudBottom || alt > cloudTop) return 0.0;
   float h = heightFraction(alt);
   vec3 pw = p + windOffset;
 
   float cov = coverage;
+  float type = lowType;
   if (useWeather > 0.5) {
-    float weather = noise3(vec3(pw.xy / 70000.0, 0.37)).r;
-    cov = clamp(coverage * mix(0.55, 1.45, weather), 0.0, 1.0);
+    vec3 weather = noise3(vec3(pw.xy / 70000.0, 0.37));
+    cov = clamp(coverage * mix(0.55, 1.45, weather.r), 0.0, 1.0);
+    type = clamp(lowType + (weather.g - 0.5) * 0.6, 0.0, 1.0);
   }
-  float profile = useProfile > 0.5 ? smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(0.45, 1.0, h)) : 1.0;
+  // 高さ方向の形。積雲は下が平らで上が丸く高く、層雲は低く平たい
+  float profile = useProfile > 0.5
+    ? smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(mix(0.12, 0.45, type), mix(0.3, 1.0, type), h))
+    : 1.0;
 
   vec3 s = noise3(pw / 11000.0);
   float lowF = s.g * 0.7 + s.b * 0.3;
@@ -543,6 +562,47 @@ float cloudDensity(vec3 p, bool detail) {
     base = remap(base, mod_ * 0.35, 1.0, 0.0, 1.0);
   }
   return max(base, 0.0) * densityScale;
+}
+
+// 中層の雲（高積雲）。低層より小さな塊が並び、薄い
+float midDensity(vec3 p, bool detail) {
+  float alt = p.z;
+  if (midCoverage <= 0.0 || alt < midBottom || alt > midTop) return 0.0;
+  float h = clamp((alt - midBottom) / (midTop - midBottom), 0.0, 1.0);
+  vec3 pw = p + windOffset * 1.5;  // 上空ほど風が強い
+
+  float weather = noise3(vec3(pw.xy / 50000.0, 0.83)).r;
+  float cov = clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
+  float profile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.35, 1.0, h));
+
+  vec3 s = noise3(pw / vec3(4500.0, 4500.0, 3000.0) + vec3(0.5, 0.5, 0.0));
+  float base = remap(s.r, -(1.0 - s.g), 1.0, 0.0, 1.0) * profile;
+  base = remap(base, 1.0 - cov, 1.0, 0.0, 1.0) * cov;
+  if (base <= 0.0) return 0.0;
+
+  if (detail) {
+    vec3 d = noise3(pw / 700.0);
+    base = remap(base, (d.g * 0.6 + d.b * 0.4) * 0.4, 1.0, 0.0, 1.0);
+  }
+  return max(base, 0.0) * densityScale * 0.7;
+}
+
+// 雲の密度。低層と中層は高さが重ならないので足すだけでよい
+float cloudDensity(vec3 p, bool detail) {
+  return lowDensity(p, detail) + midDensity(p, detail);
+}
+
+// 上層の巻雲。高度 highAlt の面上の濃さ [0,1]。
+// 風の向き（東西）に引き伸ばしたノイズを、別のノイズでゆがめて筋にする
+float cirrusDensity(vec3 p) {
+  if (highCoverage <= 0.0) return 0.0;
+  vec3 pw = p + windOffset * 2.5;
+  float warp = noise3(vec3(pw.xy / 30000.0, 0.15)).r;
+  float shape = noise3(vec3(pw.x / 80000.0, pw.y / 12000.0 + warp * 0.3, 0.52)).r;
+  vec3 f = noise3(vec3(pw.x / 30000.0, pw.y / 2500.0 + warp * 0.8, 0.27));
+  float fibers = remap(f.g * 0.7 + f.b * 0.3, 0.3, 1.0, 0.0, 1.0);
+  float base = remap(shape, 1.0 - highCoverage, 1.0, 0.0, 1.0);
+  return clamp(base * fibers * 1.6, 0.0, 1.0);
 }
 `;
 
@@ -599,21 +659,26 @@ float pixelNoise(vec2 fragCoord, int mode) {
   return 0.5;
 }
 
-// 雲の層（cloudBottom〜cloudTop の平らな板）を通る区間。地面で打ち切る
-bool slabSegment(vec3 ro, vec3 rd, out float t0, out float t1) {
+// 高さ bottom〜top の平らな板を通る区間。地面で打ち切る
+bool slabSegmentOf(vec3 ro, vec3 rd, float bottom, float top, out float t0, out float t1) {
   if (abs(rd.z) < 1e-6) {
-    if (ro.z < cloudBottom || ro.z > cloudTop) return false;
+    if (ro.z < bottom || ro.z > top) return false;
     t0 = 0.0;
     t1 = MAX_DIST;
   } else {
-    float a = (cloudBottom - ro.z) / rd.z;
-    float b = (cloudTop - ro.z) / rd.z;
+    float a = (bottom - ro.z) / rd.z;
+    float b = (top - ro.z) / rd.z;
     t0 = max(min(a, b), 0.0);
     t1 = max(a, b);
   }
   if (rd.z < 0.0) t1 = min(t1, -ro.z / rd.z);
   t1 = min(t1, t0 + MAX_DIST);
   return t1 > t0;
+}
+
+// 低層（cloudBottom〜cloudTop）を通る区間
+bool slabSegment(vec3 ro, vec3 rd, out float t0, out float t1) {
+  return slabSegmentOf(ro, rd, cloudBottom, cloudTop, t0, t1);
 }
 
 float hg(float c, float g) {
@@ -627,26 +692,26 @@ float phaseFunction(float c) {
   return mix(hg(c, 0.75), hg(c, -0.25), 0.3) * 4.0 * PI;
 }
 
+// 区間 [t0, t1] を steps 歩でレイマーチする。bottom〜top はその層の高さ（光の計算に使う）
 // integ  0: 区間の中で光が減ることを考えずにそのまま足す, 1: 区間ごとに積分して足す
 // 戻り値は (雲の色, 透過率)。tAvg は雲までのおおよその距離
-vec4 marchClouds(vec3 ro, vec3 rd, float jitter, int integ, out float tAvg) {
+vec4 marchSegment(vec3 ro, vec3 rd, float t0, float t1, int stepCount, float bottom, float top,
+                  float jitter, int integ, out float tAvg) {
   tAvg = 0.0;
-  float t0, t1;
-  if (!slabSegment(ro, rd, t0, t1)) return vec4(0.0, 0.0, 0.0, 1.0);
 
   vec3 sunColor = sunColorOf(sunDir);
   vec3 skyTop = skyTopOf(sunDir);
   vec3 skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + sunColor * 0.06;
   float phase = phaseFunction(dot(rd, sunDir));
-  float lightStep = (cloudTop - cloudBottom) / float(lightSteps) * 0.6;
+  float lightStep = (top - bottom) / float(lightSteps) * 0.6;
 
   float len = t1 - t0;
   float T = 1.0;
   vec3 L = vec3(0.0);
   float prevT = t0;
   for (int i = 0; i < 256; i++) {
-    if (i >= steps) break;
-    float a = (float(i) + jitter) / float(steps);
+    if (i >= stepCount) break;
+    float a = (float(i) + jitter) / float(stepCount);
     float t = t0 + len * (spacing == 1 ? a * a : a);
     float dt = t - prevT;
     prevT = t;
@@ -674,7 +739,7 @@ vec4 marchClouds(vec3 ro, vec3 rd, float jitter, int integ, out float tAvg) {
       sunTerm = exp(-od * SIGMA);
     }
     float powder = usePowder > 0.5 ? mix(1.0, 1.0 - exp(-dens * 4.0), 0.5) : 1.0;
-    float h = heightFraction(p.z);
+    float h = clamp((p.z - bottom) / (top - bottom), 0.0, 1.0);
     vec3 ambient = useAmbient > 0.5 ? mix(skyBottom, skyTop, h) * (0.6 + 0.4 * h) : vec3(0.0);
     vec3 lum = sunColor * sunTerm * phase * powder + ambient;
 
@@ -690,6 +755,95 @@ vec4 marchClouds(vec3 ro, vec3 rd, float jitter, int integ, out float tAvg) {
     if (T < 0.01) break;
   }
   if (T < 1.0) tAvg /= (1.0 - T);
+  return vec4(L, T);
+}
+
+// 低層だけをレイマーチする
+vec4 marchClouds(vec3 ro, vec3 rd, float jitter, int integ, out float tAvg) {
+  tAvg = 0.0;
+  float t0, t1;
+  if (!slabSegment(ro, rd, t0, t1)) return vec4(0.0, 0.0, 0.0, 1.0);
+  return marchSegment(ro, rd, t0, t1, steps, cloudBottom, cloudTop, jitter, integ, tAvg);
+}
+
+// 上層の巻雲。厚みのない面として光を返す。t は面までの距離
+vec4 cirrusSheet(vec3 ro, vec3 rd, out float t) {
+  t = 0.0;
+  if (highCoverage <= 0.0 || abs(rd.z) < 1e-6) return vec4(0.0, 0.0, 0.0, 1.0);
+  t = (highAlt - ro.z) / rd.z;
+  if (t <= 0.0 || (rd.z < 0.0 && ro.z + rd.z * t < 0.0)) return vec4(0.0, 0.0, 0.0, 1.0);
+  float c = cirrusDensity(ro + rd * t);
+  if (c <= 0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+  // 斜めに見るほど、雲の中を通る距離が長くなる
+  float a = 1.0 - exp(-c * CIRRUS_DEPTH / max(abs(rd.z), 0.08));
+  // 氷の粒は前方へ強く散乱するので、太陽の近くの巻雲は明るく光る
+  float cosT = dot(rd, sunDir);
+  float ph = min(mix(hg(cosT, 0.8), hg(cosT, -0.2), 0.3) * 4.0 * PI, 8.0);
+  vec3 lum = sunColorOf(sunDir) * ph * 0.7 + skyTopOf(sunDir) * 1.1 + 0.04;
+  return vec4(lum * a, 1.0 - a);
+}
+
+// 遠くの雲は空気の層に霞ませる。scale は霞む距離の目安
+vec4 hazed(vec4 c, vec3 rd, float dist, float scale) {
+  float alpha = 1.0 - c.a;
+  if (alpha <= 0.0) return c;
+  vec3 haze = skyColor(normalize(vec3(rd.xy, max(rd.z, 0.0)) + vec3(0.0, 0.0, 1e-4)));
+  float fade = exp(-dist / scale);
+  return vec4(mix(haze * alpha, c.rgb, fade), mix(1.0 - alpha * 0.85, c.a, fade));
+}
+
+// 低層・中層・上層を、視線が通る順に重ねる。layerMask の各ビットで層を選ぶ（1: 低層, 2: 中層, 4: 上層）
+// haze が 0 のときは霞ませない
+vec4 marchSky(vec3 ro, vec3 rd, float jitter, int layerMask, float haze) {
+  float start[3] = float[3](0.0, 0.0, 0.0);
+  float end[3] = float[3](0.0, 0.0, 0.0);
+  int kind[3] = int[3](0, 0, 0);
+  int n = 0;
+  float s, e;
+  if ((layerMask & 1) != 0 && coverage > 0.0 && slabSegmentOf(ro, rd, cloudBottom, cloudTop, s, e)) {
+    start[n] = s; end[n] = e; kind[n] = 0; n++;
+  }
+  if ((layerMask & 2) != 0 && midCoverage > 0.0 && slabSegmentOf(ro, rd, midBottom, midTop, s, e)) {
+    start[n] = s; end[n] = e; kind[n] = 1; n++;
+  }
+  vec4 cirrus = vec4(0.0, 0.0, 0.0, 1.0);
+  float tc;
+  if ((layerMask & 4) != 0) {
+    cirrus = cirrusSheet(ro, rd, tc);
+    if (cirrus.a < 1.0) { start[n] = tc; end[n] = tc; kind[n] = 2; n++; }
+  }
+  for (int i = 0; i < 2; i++) {
+    for (int j = 0; j < 2; j++) {
+      if (j + 1 < n && start[j + 1] < start[j]) {
+        float ts = start[j]; start[j] = start[j + 1]; start[j + 1] = ts;
+        float te = end[j]; end[j] = end[j + 1]; end[j + 1] = te;
+        int tk = kind[j]; kind[j] = kind[j + 1]; kind[j + 1] = tk;
+      }
+    }
+  }
+  vec3 L = vec3(0.0);
+  float T = 1.0;
+  for (int k = 0; k < 3; k++) {
+    if (k >= n) break;
+    vec4 c;
+    float dist;
+    float scale;
+    if (kind[k] == 0) {
+      c = marchSegment(ro, rd, start[k], end[k], steps, cloudBottom, cloudTop, jitter, 1, dist);
+      scale = 45000.0;
+    } else if (kind[k] == 1) {
+      c = marchSegment(ro, rd, start[k], end[k], steps / 2, midBottom, midTop, jitter, 1, dist);
+      scale = 70000.0;
+    } else {
+      c = cirrus;
+      dist = start[k];
+      scale = 150000.0;
+    }
+    if (haze > 0.0) c = hazed(c, rd, dist, scale);
+    L += T * c.rgb;
+    T *= c.a;
+    if (T < 0.01) break;
+  }
   return vec4(L, T);
 }
 `;

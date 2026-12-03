@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>雲の3つの層 | 雲の手法デモ</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas class="view" id="view" title="ドラッグで見回せます"></canvas>
+<div class="panel">
+  <header>
+    <a class="icon-btn" href="./" title="デモの一覧へ戻る"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></a>
+    <h1>雲の3つの層</h1>
+    <span class="icon-btn" title="高さの違う3つの層の雲を重ねて描きます。&#10;&#10;低層（1,500〜3,300 m）は層雲から積雲まで。「低層の形」で、層の下のほうに平たく広がる層雲から、上のほうまで盛り上がる積雲まで変えられます。雲の種類ごとに高さ方向の形を変える考え方は [1] によるものです。&#10;&#10;中層（4,500〜5,700 m）は高積雲で、低層より小さな塊が並ぶ薄い層です。上層（9,000 m）は巻雲で、厚みのない面として描き、東西に引き伸ばしたノイズをゆがめて筋にしています。氷の粒は前方へ強く散乱するので、太陽の近くの巻雲は明るく光ります。&#10;&#10;視線が通る層を手前から順に重ねるので、雲の上や中層の上に視点を移しても前後が正しく見えます。高い層ほど空気が薄いので、霞み始める距離も長くしています。番号は README の文献の番号です。"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>
+  </header>
+  <label title="カメラを置く高さ">視点
+    <select id="viewpoint">
+      <option value="ground" selected>地上から見上げる（300 m）</option>
+      <option value="aboveLow">低層の上（4,000 m）</option>
+      <option value="aboveMid">中層の上（7,000 m）</option>
+    </select></label>
+  <div class="group"></div>
+  <label class="check" title="層雲〜積雲（1,500〜3,300 m）">低層
+    <input id="showLow" type="checkbox" checked /></label>
+  <label title="低い空の雲が空を占める割合">低層の雲量 <output id="coverageOut"></output>
+    <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.25" /></label>
+  <label title="左ほど低く平たく広がる層雲、右ほど盛り上がる積雲。場所によって少しずつ変わる">低層の形 <output id="lowTypeOut"></output>
+    <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
+  <label class="check" title="高積雲（4,500〜5,700 m）">中層
+    <input id="showMid" type="checkbox" checked /></label>
+  <label title="小さな塊が並ぶ雲（高積雲）の量">中層の雲量 <output id="midCoverageOut"></output>
+    <input id="midCoverage" type="range" min="0" max="1" step="0.01" value="0.35" /></label>
+  <label class="check" title="巻雲（9,000 m）">上層
+    <input id="showHigh" type="checkbox" checked /></label>
+  <label title="すじ状の薄い雲（巻雲）の量">上層の雲量 <output id="highCoverageOut"></output>
+    <input id="highCoverage" type="range" min="0" max="1" step="0.01" value="0.45" /></label>
+  <div class="group"></div>
+  <label title="地平線からの角度">太陽の高さ <output id="sunElevationOut"></output>
+    <input id="sunElevation" type="range" min="1" max="80" step="1" value="25" /></label>
+  <label title="北から時計回りの角度">太陽の方位 <output id="sunAzimuthOut"></output>
+    <input id="sunAzimuth" type="range" min="0" max="359" step="1" value="230" /></label>
+  <label class="check" title="遠くの雲を空の色に霞ませる">遠くを霞ませる
+    <input id="useHaze" type="checkbox" checked /></label>
+  <div class="status" id="status">ノイズを作っています…</div>
+</div>
+<script type="module">
+import * as C from "./common.js";
+
+const canvas = document.getElementById("view");
+const { gl, floatOk } = C.initGL(canvas);
+const params = C.defaultCloudParams();
+params.steps = 64;
+params.lightSteps = 4;
+const sun = { elevation: 25, azimuth: 230 };
+const VIEWPOINTS = {
+  ground: { z: 300, pitch: 22 },
+  aboveLow: { z: 4000, pitch: 4 },
+  aboveMid: { z: 7000, pitch: -6 },
+};
+const camera = C.createLookCamera({ position: [0, 0, 300], heading: 110, pitch: 22 });
+const view = { showLow: true, showMid: true, showHigh: true, useHaze: true };
+const acc = C.createAccumulator(gl, floatOk);
+const SCALE = 0.75;
+let textures = null;
+let prog = null;
+
+const fragment = `
+${C.CLOUD_GLSL}
+uniform float frameOffset;
+uniform int layerMask;
+uniform float haze;
+in vec2 v_uv;
+out vec4 outColor;
+void main() {
+  vec3 rd = rayDir(v_uv);
+  float jitter = fract(pixelNoise(gl_FragCoord.xy, 2) + frameOffset);
+  vec4 c = marchSky(camPos, rd, jitter, layerMask, haze);
+  outColor = vec4(backgroundColor(camPos, rd) * c.a + c.rgb, 1.0);
+}`;
+
+function frame() {
+  if (!prog) return;
+  if (C.fitCanvas(canvas, SCALE)) acc.reset();
+  acc.resize(canvas.width, canvas.height);
+  if (acc.done) return;
+  C.bindTarget(gl, acc.frameTarget);
+  prog.use();
+  C.bindCloudTextures(prog, textures);
+  C.setCloudUniforms(prog, params);
+  C.setCameraUniforms(prog, camera, canvas.width / canvas.height);
+  const mask = (view.showLow ? 1 : 0) | (view.showMid ? 2 : 0) | (view.showHigh ? 4 : 0);
+  prog.f("frameOffset", (acc.count * 0.6180339887) % 1).i("layerMask", mask).f("haze", view.useHaze ? 1 : 0);
+  prog.draw();
+  acc.present(true);
+  C.setStatus(`${acc.count} フレームを平均`);
+}
+
+const reset = () => acc.reset();
+const percent = (v) => `${Math.round(v * 100)}%`;
+C.bindSelect("viewpoint", (v) => {
+  const vp = VIEWPOINTS[v];
+  camera.position[2] = vp.z;
+  camera.pitch = vp.pitch;
+  reset();
+});
+for (const id of ["showLow", "showMid", "showHigh", "useHaze"]) {
+  C.bindCheck(id, (v) => { view[id] = v; reset(); });
+}
+C.bindRange("coverage", percent, (v) => { params.coverage = v; reset(); });
+C.bindRange("lowType", (v) => (v < 0.3 ? "層雲" : v < 0.65 ? "層積雲" : "積雲"), (v) => { params.lowType = v; reset(); });
+C.bindRange("midCoverage", percent, (v) => { params.midCoverage = v; reset(); });
+C.bindRange("highCoverage", percent, (v) => { params.highCoverage = v; reset(); });
+const updateSun = () => { params.sunDir = C.sunVector(sun.elevation, sun.azimuth); reset(); };
+C.bindRange("sunElevation", (v) => `${v}°`, (v) => { sun.elevation = v; updateSun(); });
+C.bindRange("sunAzimuth", (v) => `${v}°`, (v) => { sun.azimuth = v; updateSun(); });
+C.attachDragLook(canvas, camera, reset);
+
+C.afterFirstPaint(() => {
+  textures = C.createCloudTextures(gl);
+  prog = C.createProgram(gl, fragment);
+  C.startLoop(frame);
+});
+</script>
+</body>
+</html>

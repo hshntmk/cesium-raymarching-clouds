@@ -120,7 +120,8 @@ TAA で前フレームの値を今フレームの周囲 3×3 画素の最小値�
 | ページ | 切り替えられるもの |
 |---|---|
 | [`noise.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/noise.html) | Perlin、Worley、Perlin-Worley、細部用 Worley の断面 |
-| [`density.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/density.html) | 天気図、高さによる形、雲量で削る処理、細部の侵食 |
+| [`density.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/density.html) | 天気図、高さによる形、雲量で削る処理、細部の侵食、低層の形（層雲〜積雲） |
+| [`layers.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/layers.html) | 低層・中層・上層それぞれの表示と雲量、低層の形、視点の高さ（地上、低層の上、中層の上）、遠くの霞 |
 | [`lighting.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/lighting.html) | 位相関数（等方、HG 1つ、2つのローブ）、多重散乱の近似、パウダー効果、空からの光 |
 | [`integration.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/integration.html) | 明るさをそのまま足す方法と、区間ごとに積分する方法（左右に並べて表示） |
 | [`shadow.html`](https://hshntmk.github.io/cesium-raymarching-clouds/demos/shadow.html) | 地面の影、影の計算に細部を入れるか、影の中の明るさ、影のステップ数 |
