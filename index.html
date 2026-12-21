@@ -33,7 +33,7 @@
 <body>
 <div id="cesiumContainer"></div>
 <div id="panel">
-  <label class="check" title="気象庁の MSM モデルの予報値（Open-Meteo 経由）で雲を描く。富士山の周り 400 km 四方の雲量と雲底を場所ごとに使い、上空の風もデータから決める。読めるのは3か月前から2日先まで">実際の天気
+  <label class="check" title="気象庁の MSM モデルの値（京都大学生存圏研究所の生存圏データベース）で雲を描く。富士山の周り 400 km 四方の雲量と雲底を場所ごとに使い、上空の風もデータから決める。日付ごとのデータは node tools/fetch-msm.mjs で data/msm に取り込んでおく">実際の天気
     <input id="real" type="checkbox" /></label>
   <div id="weatherStatus" hidden></div>
   <label title="日本時間の日付。太陽の位置と、実際の天気の日付になる">日付
@@ -1169,12 +1169,11 @@ function createStage() {
   state.historyFrames = 0;
 }
 
-// ===== 実際の天気（Open-Meteo 経由の気象庁 MSM モデル）=====
-// 格子の点ごとに低層・中層・上層の雲量と地上の気温・露点を読み、雲量はテクスチャにして雲の段へ渡す。
-// 上空の風は中心（富士山）の1点で、低層・中層・上層に近い 850・500・300 hPa の値を読む。
-const WEATHER_API = "https://api.open-meteo.com/v1/forecast";
-const WEATHER_PAST_DAYS = 92;   // API で読める日付の範囲
-const WEATHER_FUTURE_DAYS = 2;
+// ===== 実際の天気（気象庁 MSM モデル）=====
+// tools/fetch-msm.mjs で京都大学生存圏研究所の生存圏データベースから切り出した data/msm/<日付>.json を読む。
+// 格子の点ごとに低層・中層・上層の雲量と地上の気温・露点・標高があり、雲量はテクスチャにして雲の段へ渡す。
+// 上空の風は中心（富士山）の1点で、低層・中層・上層に近い 850・500・300 hPa の値がある。
+const WEATHER_DIR = "data/msm";
 const WIND_LEVELS = [850, 500, 300];
 
 // 雲量（空を覆う割合）を、雲の密度の式の雲量に直す表 [空を覆う割合, 式の雲量]。
@@ -1197,19 +1196,7 @@ function coverToParam(table, f) {
   return table[table.length - 1][1];
 }
 
-// 格子の点の緯度経度。南西の角から東へ、行ごとに北へ並べる（テクスチャの画素と同じ順）
-const weatherPoints = [];
-{
-  const step = WEATHER_SPAN / (WEATHER_N - 1);
-  const half = (WEATHER_N - 1) / 2;
-  for (let j = 0; j < WEATHER_N; j++) {
-    for (let i = 0; i < WEATHER_N; i++) {
-      const enu = new Cesium.Cartesian3((i - half) * step, (j - half) * step, 0);
-      const c = Cesium.Cartographic.fromCartesian(Cesium.Matrix4.multiplyByPoint(enuToWorld, enu, enu));
-      weatherPoints.push({ lat: Cesium.Math.toDegrees(c.latitude), lon: Cesium.Math.toDegrees(c.longitude) });
-    }
-  }
-}
+// データの格子の点は、南西の角から東へ、行ごとに北へ並ぶ（テクスチャの画素と同じ順）
 const CENTER_POINT = (WEATHER_N * WEATHER_N - 1) / 2;
 
 const weather = {
@@ -1234,51 +1221,47 @@ const weather = {
   }),
   now: null,          // いまの時刻の値（sampleWeather の結果）
   mean: new Cesium.Cartesian4(),  // 格子全体の平均（テクスチャと同じ 0〜1 の値）
-  // 出典（CC BY 4.0）。画面に出す
-  credit: new Cesium.Credit('<a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a>', true),
+  // 出典。画面に出す
+  credit: new Cesium.Credit('<a href="https://database.rish.kyoto-u.ac.jp/arch/jmadata/" target="_blank" rel="noopener">気象庁 MSM（京都大学生存圏研究所 生存圏データベース）</a>', true),
 };
 
-async function fetchJson(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-  return res.json();
-}
-
+// 取り込んでいない日付は null
 async function fetchWeather(date) {
-  const common = `models=jma_msm&timezone=Asia%2FTokyo&start_date=${date}&end_date=${date}`;
-  const lats = weatherPoints.map((p) => p.lat.toFixed(4)).join(",");
-  const lons = weatherPoints.map((p) => p.lon.toFixed(4)).join(",");
-  const gridUrl = `${WEATHER_API}?latitude=${lats}&longitude=${lons}`
-    + `&hourly=cloud_cover_low,cloud_cover_mid,cloud_cover_high,temperature_2m,dew_point_2m&${common}`;
-  const windVars = WIND_LEVELS.flatMap((l) => [`wind_speed_${l}hPa`, `wind_direction_${l}hPa`]).join(",");
-  const windUrl = `${WEATHER_API}?latitude=${ORIGIN.lat}&longitude=${ORIGIN.lon}`
-    + `&hourly=${windVars}&wind_speed_unit=ms&${common}`;
-  const [grid, wind] = await Promise.all([fetchJson(gridUrl), fetchJson(windUrl)]);
-  return { grid, wind: wind.hourly };
+  const res = await fetch(`${WEATHER_DIR}/${date}.json`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.url}`);
+  const data = await res.json();
+  if (data.grid.n !== WEATHER_N || data.grid.span !== WEATHER_SPAN) {
+    throw new Error(`格子が合いません（${data.grid.n} 点, ${data.grid.span} m）。tools/fetch-msm.mjs で取り込み直してください`);
+  }
+  return data;
 }
 
 // hour（日本時間, 小数あり）の値を、前後の正時から直線で補間して取り出す。データがなければ null
 function sampleWeather(data, hour) {
   const i0 = Math.min(Math.floor(hour), 23), i1 = Math.min(i0 + 1, 23), t = hour - i0;
-  const at = (arr) => (arr[i0] == null || arr[i1] == null ? null : arr[i0] + (arr[i1] - arr[i0]) * t);
+  const at = (arr) => {
+    if (arr[i0] == null) return null;
+    if (t === 0) return arr[i0];
+    return arr[i1] == null ? null : arr[i0] + (arr[i1] - arr[i0]) * t;
+  };
 
   const bytes = new Uint8Array(WEATHER_N * WEATHER_N * 4);
   const max = [0, 0, 0];
-  const elev = smoothedElevations(data);
   let cover = null;
-  for (let k = 0; k < data.grid.length; k++) {
-    const h = data.grid[k].hourly;
-    const f = [h.cloud_cover_low, h.cloud_cover_mid, h.cloud_cover_high].map(at);
-    const temp = at(h.temperature_2m), dew = at(h.dew_point_2m);
-    if (f.includes(null) || temp == null || dew == null) return null;
+  for (let k = 0; k < data.points.length; k++) {
+    const p = data.points[k];
+    const f = [p.low, p.mid, p.high].map(at);
+    const temp = at(p.temp), dew = at(p.dew);
+    if (f.includes(null) || temp == null || dew == null || p.elevation == null) return null;
     for (let l = 0; l < 3; l++) {
       const param = coverToParam(COVER_TABLES[l], f[l] / 100);
       bytes[k * 4 + l] = Math.round(param * 255);
       max[l] = Math.max(max[l], param);
     }
     // 雲底。地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もり、
-    // ならした標高に足す。山の上では雲が地形の上にできる
-    const base = Math.min(Math.max(elev[k] + 125 * Math.max(temp - dew, 0), 200), WEATHER_BASE_MAX);
+    // 標高に足す。値は点の周りの格子間隔四方の平均なので、標高もならされている。山の上では雲が地形の上にできる
+    const base = Math.min(Math.max(p.elevation + 125 * Math.max(temp - dew, 0), 200), WEATHER_BASE_MAX);
     bytes[k * 4 + 3] = Math.round((base / WEATHER_BASE_MAX) * 255);
     if (k === CENTER_POINT) cover = f.map((v) => v / 100);
   }
@@ -1295,40 +1278,12 @@ function sampleWeather(data, hour) {
 
   const winds = [];
   for (const l of WIND_LEVELS) {
-    const sp = data.wind[`wind_speed_${l}hPa`], dir = data.wind[`wind_direction_${l}hPa`];
-    // 風向きは吹いてくる方角なので、風下へ向かう速さ（東・北）に直してから補間する
-    const vec = (i) => {
-      if (sp[i] == null || dir[i] == null) return null;
-      const a = Cesium.Math.toRadians(dir[i]);
-      return [-sp[i] * Math.sin(a), -sp[i] * Math.cos(a)];
-    };
-    const a = vec(i0), b = vec(i1);
-    if (!a || !b) return null;
-    winds.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    // 東向きと北向きの成分（m/s）
+    const x = at(data.wind[l].u), y = at(data.wind[l].v);
+    if (x == null || y == null) return null;
+    winds.push([x, y]);
   }
   return { bytes, max, mean, cover, bottom, baseMin, baseMax, winds };
-}
-
-// 格子の点の標高を、周りの点と重み付きで平均してならす。
-// 点の標高はその地点だけの値で、中心の点は富士山頂に当たるので、そのままでは周りの雲底まで持ち上がる
-function smoothedElevations(data) {
-  const out = new Float64Array(WEATHER_N * WEATHER_N);
-  for (let j = 0; j < WEATHER_N; j++) {
-    for (let i = 0; i < WEATHER_N; i++) {
-      let sum = 0, wsum = 0;
-      for (let dj = -1; dj <= 1; dj++) {
-        for (let di = -1; di <= 1; di++) {
-          const jj = j + dj, ii = i + di;
-          if (jj < 0 || jj >= WEATHER_N || ii < 0 || ii >= WEATHER_N) continue;
-          const w = (2 - Math.abs(di)) * (2 - Math.abs(dj));
-          sum += w * data.grid[jj * WEATHER_N + ii].elevation;
-          wsum += w;
-        }
-      }
-      out[j * WEATHER_N + i] = sum / wsum;
-    }
-  }
-  return out;
 }
 
 function updateWindVelocities() {
@@ -1376,8 +1331,6 @@ const hourInput = bindSlider("hour", null, (v) => {
 const jstDate = (days = 0) => new Date(Date.now() + 9 * 3600e3 + days * 86400e3).toISOString().slice(0, 10);
 const dateInput = document.getElementById("date");
 dateInput.value = jstDate();
-dateInput.min = jstDate(-WEATHER_PAST_DAYS);
-dateInput.max = jstDate(WEATHER_FUTURE_DAYS);
 
 function applyHour() {
   const [y, mo, d] = (dateInput.value || jstDate()).split("-").map(Number);
@@ -1492,18 +1445,24 @@ async function loadWeather() {
   if (!request) {
     request = fetchWeather(date);
     weather.cache.set(date, request);
-    request.catch(() => weather.cache.delete(date));  // 失敗したら次はもう一度読む
+    // 失敗したときと、まだ取り込んでいなかったときは、次はもう一度読む
+    request.then((d) => d || weather.cache.delete(date), () => weather.cache.delete(date));
   }
   showWeatherStatus("天気を読み込んでいます…");
   try {
     const data = await request;
     if (!realInput.checked || dateInput.value !== date) return;  // 待っているあいだに変わった
+    if (!data) {
+      showWeatherStatus("この日のデータはまだ取り込んでいません");
+      setWeatherActive(false);
+      return;
+    }
     weather.data = data;
     applyWeatherHour();
   } catch (e) {
     console.error(e);
     if (!realInput.checked || dateInput.value !== date) return;
-    showWeatherStatus("天気を読み込めませんでした。時間をおいて試してください");
+    showWeatherStatus("天気を読み込めませんでした");
     setWeatherActive(false);
   }
 }
