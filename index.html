@@ -25,31 +25,39 @@
     #panel label.check { align-items: center; }
     #panel label.check input { margin: 0; }
     #panel .sep { margin-top: 10px; border-top: 1px solid oklch(0.88 0.02 70); }
+    #panel input[type=date] { grid-column: 1 / 3; font: inherit; }
     #status { margin-top: 10px; font-size: 12px; color: oklch(0.5 0.01 60); }
+    #weatherStatus { margin-top: 4px; font-size: 12px; color: oklch(0.5 0.01 60); }
   </style>
 </head>
 <body>
 <div id="cesiumContainer"></div>
 <div id="panel">
-  <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合">低層の雲量 <output id="coverageOut"></output>
+  <label class="check" title="気象庁の MSM モデルの予報値（Open-Meteo 経由）で雲を描く。富士山の周り 160 km 四方の雲量を場所ごとに使い、雲底と上空の風もデータから決める。読めるのは3か月前から2日先まで">実際の天気
+    <input id="real" type="checkbox" /></label>
+  <div id="weatherStatus" hidden></div>
+  <label title="日本時間の日付。太陽の位置と、実際の天気の日付になる">日付
+    <input id="date" type="date" /></label>
+  <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる">時刻 <output id="hourOut"></output>
+    <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
+  <div class="sep"></div>
+  <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合。実際の天気のときは富士山の上の値">低層の雲量 <output id="coverageOut"></output>
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
   <label title="低層の雲の形。左ほど低く平たく広がる層雲、右ほど盛り上がる積雲。場所によって少しずつ変わる">低層の形 <output id="lowTypeOut"></output>
     <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
-  <label title="低層の雲の下端の高さ（楕円体高）">雲底 <output id="bottomOut"></output>
+  <label title="低層の雲の下端の高さ（楕円体高）。実際の天気のときは、地上の気温と露点から見積もる">雲底 <output id="bottomOut"></output>
     <input id="bottom" type="range" min="200" max="6000" step="50" value="1500" /></label>
   <label title="低層の雲の層の厚さ">厚さ <output id="thicknessOut"></output>
     <input id="thickness" type="range" min="300" max="6000" step="50" value="1800" /></label>
-  <label title="高さ 4.5 km あたりの、小さな塊が並ぶ雲（高積雲）の量">中層の雲量 <output id="midCoverageOut"></output>
+  <label title="高さ 4.5 km あたりの、小さな塊が並ぶ雲（高積雲）の量。実際の天気のときは富士山の上の値">中層の雲量 <output id="midCoverageOut"></output>
     <input id="midCoverage" type="range" min="0" max="1" step="0.01" value="0.3" /></label>
-  <label title="高さ 9 km あたりの、すじ状の薄い雲（巻雲）の量">上層の雲量 <output id="highCoverageOut"></output>
+  <label title="高さ 9 km あたりの、すじ状の薄い雲（巻雲）の量。実際の天気のときは富士山の上の値">上層の雲量 <output id="highCoverageOut"></output>
     <input id="highCoverage" type="range" min="0" max="1" step="0.01" value="0.4" /></label>
   <div class="sep"></div>
   <label title="雲の濃さ。上げるほど光を通しにくくなる">濃さ <output id="densityOut"></output>
     <input id="density" type="range" min="0.1" max="3" step="0.05" value="1" /></label>
-  <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）">風 <output id="windOut"></output>
+  <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）。実際の天気のときは、低層（850 hPa）の実際の風の速さ">風 <output id="windOut"></output>
     <input id="wind" type="range" min="0" max="300" step="5" value="60" /></label>
-  <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる">時刻 <output id="hourOut"></output>
-    <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
   <label title="雲を描く解像度とサンプル数。重いときは下げる">品質
     <select id="quality">
       <option value="low">低（1/4 解像度）</option>
@@ -394,12 +402,21 @@ bool layerSegment(vec3 dir, float sceneT, float bottom, float top, out float tSt
 `;
 
 // 雲の密度（雲の段と地面の影の段で使う）
+// 実際の天気を読む格子。富士山を中心に WEATHER_SPAN (m) 四方を WEATHER_N×WEATHER_N 点で取る
+const WEATHER_N = 9;
+const WEATHER_SPAN = 160000;
+
 const DENSITY_GLSL = /* glsl */ `
 uniform sampler2D noiseTex;
 uniform mat3 worldToEnu;
 uniform float densityScale;
 uniform float lowType;       // 低層の形。0: 層雲, 0.5: 層積雲, 1: 積雲
-uniform vec3 windOffset;
+uniform vec3 windOffset;     // 層ごとに風で流れた量
+uniform vec3 midWindOffset;
+uniform vec3 highWindOffset;
+uniform vec2 cirrusDir;      // 巻雲の筋の向き（上層の風下の向き）
+uniform sampler2D weatherTex;  // 実際の天気の雲量（r: 低層, g: 中層, b: 上層）。格子の点ごとの値
+uniform float realWeather;     // 1 のとき weatherTex の雲量を使う
 const float NOISE_N = 64.0;
 const float CIRRUS_DEPTH = 0.3;  // 巻雲の濃さ（真上を見たときの光学的厚さの最大値）
 const float PI = 3.14159265;
@@ -450,6 +467,15 @@ vec3 shapeNoise(vec3 q) {
   return s;
 }
 
+// 実際の天気の雲量。富士山を中心にした WEATHER_SPAN 四方の格子を、場所に合わせて補間して読む。
+// 格子の外は端の値のまま
+const float WEATHER_N = ${WEATHER_N}.0;
+const float WEATHER_SPAN = ${WEATHER_SPAN}.0;
+vec3 realCover(vec3 p) {
+  vec2 uv = clamp(p.xy / WEATHER_SPAN + 0.5, 0.0, 1.0) * (WEATHER_N - 1.0) / WEATHER_N + 0.5 / WEATHER_N;
+  return texture(weatherTex, uv).rgb;
+}
+
 // 基準球からの高度。|q|-R を桁落ちしない形で計算する
 float altitudeOf(vec3 p) {
   vec3 q = p + vec3(0.0, 0.0, radius);
@@ -468,7 +494,9 @@ float lowDensity(vec3 p, float alt, bool detail) {
 
   // 広い範囲での雲の出やすさ（天気図に相当）と、雲の形の場所ごとの違い
   vec3 weather = noise3(vec3(pw.xy / 70000.0, 0.37));
-  float cov = clamp(coverage * mix(0.55, 1.45, weather.r), 0.0, 1.0);
+  float cov = realWeather > 0.5
+    ? clamp(realCover(p).r * mix(0.85, 1.15, weather.r), 0.0, 1.0)
+    : clamp(coverage * mix(0.55, 1.45, weather.r), 0.0, 1.0);
   float type = clamp(lowType + (weather.g - 0.5) * 0.6, 0.0, 1.0);
 
   // 高さ方向の形。積雲は下が平らで上が丸く高く、層雲は低く平たい
@@ -482,7 +510,7 @@ float lowDensity(vec3 p, float alt, bool detail) {
 
   if (detail) {
     // 細部のノイズは 1.4 km ごとに繰り返すので、雲の形で位置をずらして規則的な並びを崩す
-    vec3 d = noise3(pw / 1400.0 + vec3(s.g, s.b, windOffset.x / 40000.0) * vec3(0.8, 0.8, 1.0));
+    vec3 d = noise3(pw / 1400.0 + vec3(s.g, s.b, length(windOffset.xy) / 40000.0) * vec3(0.8, 0.8, 1.0));
     float hf = d.g * 0.6 + d.b * 0.4;
     // 雲の下側は細く毛羽立ち、上側はモコモコに
     float mod_ = mix(1.0 - hf, hf, clamp(h * 6.0, 0.0, 1.0));
@@ -495,10 +523,12 @@ float lowDensity(vec3 p, float alt, bool detail) {
 float midDensity(vec3 p, float alt, bool detail) {
   if (midCoverage <= 0.0 || alt < midBottom || alt > midTop) return 0.0;
   float h = clamp((alt - midBottom) / (midTop - midBottom), 0.0, 1.0);
-  vec3 pw = p + windOffset * 1.5;  // 上空ほど風が強い
+  vec3 pw = p + midWindOffset;
 
   float weather = noise3(vec3(pw.xy / 50000.0, 0.83)).r;
-  float cov = clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
+  float cov = realWeather > 0.5
+    ? clamp(realCover(p).g * mix(0.85, 1.15, weather), 0.0, 1.0)
+    : clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
   float profile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.35, 1.0, h));
 
   vec3 s = shapeNoise(pw / vec3(4500.0, 4500.0, 3000.0) + vec3(0.5, 0.5, 0.0));
@@ -520,10 +550,12 @@ float cloudDensity(vec3 p, bool detail) {
 }
 
 // 上層の巻雲。高度 highAlt の球面上の濃さ [0,1] を返す。
-// 風の向き（東西）に引き伸ばしたノイズで、ほぼまっすぐな筋にする
+// 風の向きに引き伸ばしたノイズで、ほぼまっすぐな筋にする
 float cirrusDensity(vec3 p) {
   if (highCoverage <= 0.0) return 0.0;
-  vec3 pw = p + windOffset * 2.5;
+  vec3 q = p + highWindOffset;
+  // x を筋の向き、y をそれに直交する向きにとり直す
+  vec2 pw = vec2(dot(q.xy, cirrusDir), dot(q.xy, vec2(-cirrusDir.y, cirrusDir.x)));
   float warp = noise3(vec3(pw.xy / 40000.0, 0.15)).r;  // 筋をわずかに曲げる
   float shape = noise3(vec3(pw.x / 80000.0, pw.y / 12000.0 + warp * 0.08, 0.52)).r;
   // 筋の並びも周期の違う 2 枚を重ねて、同じ間隔で繰り返さないようにする
@@ -532,7 +564,8 @@ float cirrusDensity(vec3 p) {
   float f = (f1.g * 0.7 + f1.b * 0.3 + f2.g * 0.7 + f2.b * 0.3) * 0.5;
   f = (f - 0.476) * 1.41 + 0.476;  // 平均で狭まった濃淡の幅を戻す
   float fibers = remap(f, 0.3, 1.0, 0.0, 1.0);
-  float base = remap(shape, 1.0 - highCoverage, 1.0, 0.0, 1.0);
+  float cov = realWeather > 0.5 ? realCover(p).b : highCoverage;
+  float base = remap(shape, 1.0 - cov, 1.0, 0.0, 1.0);
   return clamp(base * fibers * 1.6, 0.0, 1.0);
 }
 `;
@@ -727,7 +760,9 @@ uniform vec3 prevForward;
 uniform vec3 prevRight;
 uniform vec3 prevUp;
 uniform vec2 prevTanHalfFov;
-uniform vec3 windDelta;       // 前フレームから雲が風で動いた量
+uniform vec3 windDelta;       // 前フレームから雲が風で動いた量（低層・中層・上層）
+uniform vec3 midWindDelta;
+uniform vec3 highWindDelta;
 uniform float historyWeight;  // 0 のときは履歴を使わない
 
 bool invalid(vec4 v) {
@@ -761,19 +796,19 @@ void main() {
   vec3 dir = rayDir(uv);
   float sceneT = sceneDistance(uv, dir);
   float d = 50000.0;
-  float windScale = 1.0;  // 層ごとの風の強さ（雲の段と同じ倍率）
+  vec3 delta = windDelta;
   float s, e;
   if (coverage > 0.0 && layerSegment(dir, sceneT, cloudBottom, cloudTop, s, e)) {
     d = s + 0.3 * min(e - s, 8000.0);
   } else if (midCoverage > 0.0 && layerSegment(dir, sceneT, midBottom, midTop, s, e)) {
     d = s + 0.3 * min(e - s, 4000.0);
-    windScale = 1.5;
+    delta = midWindDelta;
   } else if (highCoverage > 0.0 && sheetHit(camPos, camAlt, dir, highAlt, s) && s < sceneT) {
     d = s;
-    windScale = 2.5;
+    delta = highWindDelta;
   }
   // 雲の模様は風で流れているので、前フレームではその分だけ風上にあった
-  vec3 pos = camPos + dir * d + windDelta * windScale;
+  vec3 pos = camPos + dir * d + delta;
   vec3 rel = pos - prevCamPos;
   float z = dot(rel, prevForward);
   vec2 prevNdc = vec2(dot(rel, prevRight) / (z * prevTanHalfFov.x),
@@ -910,9 +945,14 @@ const state = {
   cam: newCamera(),
   prevCam: newCamera(),
   camAlt: 0,
-  windOffset: new Cesium.Cartesian3(),
-  prevWindOffset: new Cesium.Cartesian3(),
-  windDelta: new Cesium.Cartesian3(),
+  // 層（低層・中層・上層）ごとの風。velocity は風下へ向かう速さ（m/s, 東・北）
+  winds: [0, 1, 2].map(() => ({
+    velocity: new Cesium.Cartesian2(),
+    offset: new Cesium.Cartesian3(),
+    prev: new Cesium.Cartesian3(),
+    delta: new Cesium.Cartesian3(),
+  })),
+  cirrusDir: new Cesium.Cartesian2(1, 0),
   coverage: 0.55, lowType: 0.8, bottom: 1500, thickness: 1800,
   midCoverage: 0.3, highCoverage: 0.4,
   density: 1, wind: 60,
@@ -937,7 +977,6 @@ function halton(i, base) {
 let lastTime = performance.now();
 scene.preRender.addEventListener(() => {
   copyCamera(state.cam, state.prevCam);
-  Cesium.Cartesian3.clone(state.windOffset, state.prevWindOffset);
 
   const cam = scene.camera;
   const c = state.cam;
@@ -954,9 +993,14 @@ scene.preRender.addEventListener(() => {
   const now = performance.now();
   const dt = Math.min((now - lastTime) / 1000, 0.1);
   lastTime = now;
-  state.windOffset.x -= state.wind * dt;   // 雲が東へ流れる
-  state.windOffset.y -= state.wind * 0.3 * dt;
-  Cesium.Cartesian3.subtract(state.windOffset, state.prevWindOffset, state.windDelta);
+  updateWindVelocities();
+  for (const w of state.winds) {
+    // 模様を風上へずらすと、雲が風下へ流れて見える
+    Cesium.Cartesian3.clone(w.offset, w.prev);
+    w.offset.x -= w.velocity.x * dt;
+    w.offset.y -= w.velocity.y * dt;
+    Cesium.Cartesian3.subtract(w.offset, w.prev, w.delta);
+  }
 
   // 画面サイズが変わったら履歴は使えない
   const w = scene.drawingBufferWidth, h = scene.drawingBufferHeight;
@@ -990,7 +1034,8 @@ let blueNoiseCanvas;
 const MID_BOTTOM = 4500;
 const MID_THICKNESS = 1200;
 const HIGH_ALT = 9000;
-const midBottom = () => Math.max(MID_BOTTOM, state.bottom + state.thickness + 400);
+const cloudBottom = () => (weather.active ? weather.now.bottom : state.bottom);
+const midBottom = () => Math.max(MID_BOTTOM, cloudBottom() + state.thickness + 400);
 const midTop = () => midBottom() + MID_THICKNESS;
 const highAlt = () => Math.max(HIGH_ALT, midTop() + 1500);
 
@@ -1003,14 +1048,31 @@ function cameraUniforms() {
     camRight: () => state.cam.right,
     camUp: () => state.cam.up,
     tanHalfFov: () => state.cam.tanHalfFov,
-    cloudBottom: () => state.bottom,
-    cloudTop: () => state.bottom + state.thickness,
+    cloudBottom,
+    cloudTop: () => cloudBottom() + state.thickness,
     midBottom,
     midTop,
     highAlt,
-    coverage: () => state.coverage,
-    midCoverage: () => state.midCoverage,
-    highCoverage: () => state.highCoverage,
+    // 実際の天気のときは格子の中の最大値。雲のない層を飛ばす判定に使う
+    coverage: () => (weather.active ? weather.now.max[0] : state.coverage),
+    midCoverage: () => (weather.active ? weather.now.max[1] : state.midCoverage),
+    highCoverage: () => (weather.active ? weather.now.max[2] : state.highCoverage),
+  };
+}
+
+// 雲の密度を計算するステージ（雲・地面の影）に共通の uniform
+function densityUniforms() {
+  return {
+    noiseTex: noiseCanvas,
+    worldToEnu: worldToEnu3,
+    lowType: () => state.lowType,
+    densityScale: () => state.density,
+    windOffset: () => state.winds[0].offset,
+    midWindOffset: () => state.winds[1].offset,
+    highWindOffset: () => state.winds[2].offset,
+    cirrusDir: () => state.cirrusDir,
+    weatherTex: () => weather.texture,
+    realWeather: () => (weather.active ? 1.0 : 0.0),
   };
 }
 
@@ -1033,12 +1095,8 @@ function createStage() {
     pixelDatatype,
     uniforms: {
       ...cameraUniforms(),
-      noiseTex: noiseCanvas,
+      ...densityUniforms(),
       blueNoiseTex: blueNoiseCanvas,
-      worldToEnu: worldToEnu3,
-      lowType: () => state.lowType,
-      densityScale: () => state.density,
-      windOffset: () => state.windOffset,
       subpixelJitter: () => state.subpixelJitter,
       frameJitter: () => state.frameJitter,
     },
@@ -1049,11 +1107,7 @@ function createStage() {
     textureScale: q.scale,
     uniforms: {
       ...cameraUniforms(),
-      noiseTex: noiseCanvas,
-      worldToEnu: worldToEnu3,
-      lowType: () => state.lowType,
-      densityScale: () => state.density,
-      windOffset: () => state.windOffset,
+      ...densityUniforms(),
       shadowEnabled: () => (state.shadows ? 1.0 : 0.0),
     },
   });
@@ -1072,7 +1126,9 @@ function createStage() {
       prevRight: () => state.prevCam.right,
       prevUp: () => state.prevCam.up,
       prevTanHalfFov: () => state.prevCam.tanHalfFov,
-      windDelta: () => state.windDelta,
+      windDelta: () => state.winds[0].delta,
+      midWindDelta: () => state.winds[1].delta,
+      highWindDelta: () => state.winds[2].delta,
       historyWeight: () => (state.taa && state.historyFrames > 2 ? 0.9 : 0.0),
     },
   });
@@ -1102,6 +1158,152 @@ function createStage() {
   state.historyFrames = 0;
 }
 
+// ===== 実際の天気（Open-Meteo 経由の気象庁 MSM モデル）=====
+// 格子の点ごとに低層・中層・上層の雲量と地上の気温・露点を読み、雲量はテクスチャにして雲の段へ渡す。
+// 上空の風は中心（富士山）の1点で、低層・中層・上層に近い 850・500・300 hPa の値を読む。
+const WEATHER_API = "https://api.open-meteo.com/v1/forecast";
+const WEATHER_PAST_DAYS = 92;   // API で読める日付の範囲
+const WEATHER_FUTURE_DAYS = 2;
+const WIND_LEVELS = [850, 500, 300];
+
+// 雲量（空を覆う割合）を、雲の密度の式の雲量に直す表 [空を覆う割合, 式の雲量]。
+// 式の雲量を変えながら、真上を見て雲がある割合を数えて作った。
+// 低層と中層は光学的厚さが 0.5 を超える割合、上層は巻雲の濃さが 0.1 を超える割合
+const COVER_TABLES = [
+  [[0, 0], [0.03, 0.05], [0.09, 0.1], [0.2, 0.15], [0.32, 0.2], [0.62, 0.3], [0.84, 0.4], [0.95, 0.5], [1, 0.65]],
+  [[0, 0], [0.01, 0.1], [0.07, 0.15], [0.15, 0.2], [0.43, 0.3], [0.74, 0.4], [0.92, 0.5], [1, 0.65]],
+  [[0, 0], [0.02, 0.1], [0.07, 0.2], [0.18, 0.3], [0.31, 0.4], [0.42, 0.5], [0.51, 0.6], [0.61, 0.7], [0.69, 0.8], [0.79, 1]],
+];
+function coverToParam(table, f) {
+  if (f <= 0) return 0;
+  for (let i = 1; i < table.length; i++) {
+    const [f1, c1] = table[i];
+    if (f <= f1) {
+      const [f0, c0] = table[i - 1];
+      return c0 + ((c1 - c0) * (f - f0)) / (f1 - f0);
+    }
+  }
+  return table[table.length - 1][1];
+}
+
+// 格子の点の緯度経度。南西の角から東へ、行ごとに北へ並べる（テクスチャの画素と同じ順）
+const weatherPoints = [];
+{
+  const step = WEATHER_SPAN / (WEATHER_N - 1);
+  const half = (WEATHER_N - 1) / 2;
+  for (let j = 0; j < WEATHER_N; j++) {
+    for (let i = 0; i < WEATHER_N; i++) {
+      const enu = new Cesium.Cartesian3((i - half) * step, (j - half) * step, 0);
+      const c = Cesium.Cartographic.fromCartesian(Cesium.Matrix4.multiplyByPoint(enuToWorld, enu, enu));
+      weatherPoints.push({ lat: Cesium.Math.toDegrees(c.latitude), lon: Cesium.Math.toDegrees(c.longitude) });
+    }
+  }
+}
+const CENTER_POINT = (WEATHER_N * WEATHER_N - 1) / 2;
+
+const weather = {
+  active: false,      // 実際の天気で描いているか
+  cache: new Map(),   // 日付 → 読み込み（Promise）
+  data: null,         // いま選んでいる日付のデータ
+  // Cesium の非公開の Texture を使う。uniform に関数で渡すと、中身を書き換えても作り直さずに済む
+  texture: new Cesium.Texture({
+    context: scene.context,
+    width: WEATHER_N,
+    height: WEATHER_N,
+    pixelFormat: Cesium.PixelFormat.RGBA,
+    pixelDatatype: Cesium.PixelDatatype.UNSIGNED_BYTE,
+    source: { width: WEATHER_N, height: WEATHER_N, arrayBufferView: new Uint8Array(WEATHER_N * WEATHER_N * 4) },
+    flipY: false,
+    sampler: new Cesium.Sampler({
+      wrapS: Cesium.TextureWrap.CLAMP_TO_EDGE,
+      wrapT: Cesium.TextureWrap.CLAMP_TO_EDGE,
+      minificationFilter: Cesium.TextureMinificationFilter.LINEAR,
+      magnificationFilter: Cesium.TextureMagnificationFilter.LINEAR,
+    }),
+  }),
+  now: null,          // いまの時刻の値（sampleWeather の結果）
+  // 出典（CC BY 4.0）。画面に出す
+  credit: new Cesium.Credit('<a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a>', true),
+};
+
+async function fetchJson(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+  return res.json();
+}
+
+async function fetchWeather(date) {
+  const common = `models=jma_msm&timezone=Asia%2FTokyo&start_date=${date}&end_date=${date}`;
+  const lats = weatherPoints.map((p) => p.lat.toFixed(4)).join(",");
+  const lons = weatherPoints.map((p) => p.lon.toFixed(4)).join(",");
+  const gridUrl = `${WEATHER_API}?latitude=${lats}&longitude=${lons}`
+    + `&hourly=cloud_cover_low,cloud_cover_mid,cloud_cover_high,temperature_2m,dew_point_2m&${common}`;
+  const windVars = WIND_LEVELS.flatMap((l) => [`wind_speed_${l}hPa`, `wind_direction_${l}hPa`]).join(",");
+  const windUrl = `${WEATHER_API}?latitude=${ORIGIN.lat}&longitude=${ORIGIN.lon}`
+    + `&hourly=${windVars}&wind_speed_unit=ms&${common}`;
+  const [grid, wind] = await Promise.all([fetchJson(gridUrl), fetchJson(windUrl)]);
+  return { grid, wind: wind.hourly };
+}
+
+// hour（日本時間, 小数あり）の値を、前後の正時から直線で補間して取り出す。データがなければ null
+function sampleWeather(data, hour) {
+  const i0 = Math.min(Math.floor(hour), 23), i1 = Math.min(i0 + 1, 23), t = hour - i0;
+  const at = (arr) => (arr[i0] == null || arr[i1] == null ? null : arr[i0] + (arr[i1] - arr[i0]) * t);
+
+  const bytes = new Uint8Array(WEATHER_N * WEATHER_N * 4);
+  const max = [0, 0, 0];
+  const bases = [];
+  let cover = null;
+  for (let k = 0; k < data.grid.length; k++) {
+    const h = data.grid[k].hourly;
+    const f = [h.cloud_cover_low, h.cloud_cover_mid, h.cloud_cover_high].map(at);
+    const temp = at(h.temperature_2m), dew = at(h.dew_point_2m);
+    if (f.includes(null) || temp == null || dew == null) return null;
+    for (let l = 0; l < 3; l++) {
+      const param = coverToParam(COVER_TABLES[l], f[l] / 100);
+      bytes[k * 4 + l] = Math.round(param * 255);
+      max[l] = Math.max(max[l], param);
+    }
+    bytes[k * 4 + 3] = 255;
+    if (k === CENTER_POINT) cover = f.map((v) => v / 100);
+    // 地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もる
+    bases.push(data.grid[k].elevation + 125 * Math.max(temp - dew, 0));
+  }
+  // 雲底は格子全体の中央値。山の上の点だけに引っぱられないようにする
+  bases.sort((a, b) => a - b);
+  const bottom = Math.min(Math.max(Math.round(bases[bases.length >> 1] / 50) * 50, 200), 5000);
+
+  const winds = [];
+  for (const l of WIND_LEVELS) {
+    const sp = data.wind[`wind_speed_${l}hPa`], dir = data.wind[`wind_direction_${l}hPa`];
+    // 風向きは吹いてくる方角なので、風下へ向かう速さ（東・北）に直してから補間する
+    const vec = (i) => {
+      if (sp[i] == null || dir[i] == null) return null;
+      const a = Cesium.Math.toRadians(dir[i]);
+      return [-sp[i] * Math.sin(a), -sp[i] * Math.cos(a)];
+    };
+    const a = vec(i0), b = vec(i1);
+    if (!a || !b) return null;
+    winds.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+  }
+  return { bytes, max, cover, bottom, winds };
+}
+
+function updateWindVelocities() {
+  if (weather.active) {
+    weather.now.winds.forEach(([x, y], l) => {
+      state.winds[l].velocity.x = x;
+      state.winds[l].velocity.y = y;
+    });
+  } else {
+    // 東向きの風。上空ほど強くする
+    [1, 1.5, 2.5].forEach((k, l) => {
+      state.winds[l].velocity.x = state.wind * k;
+      state.winds[l].velocity.y = state.wind * 0.3 * k;
+    });
+  }
+}
+
 // ===== UI =====
 function bindSlider(id, key, format) {
   const input = document.getElementById(id);
@@ -1128,13 +1330,21 @@ const hourInput = bindSlider("hour", null, (v) => {
   const h = Math.floor(v), m = Math.round((v - h) * 60);
   return `${h}:${String(m).padStart(2, "0")}`;
 });
+// 日本時間の日付（YYYY-MM-DD）。days 日後
+const jstDate = (days = 0) => new Date(Date.now() + 9 * 3600e3 + days * 86400e3).toISOString().slice(0, 10);
+const dateInput = document.getElementById("date");
+dateInput.value = jstDate();
+dateInput.min = jstDate(-WEATHER_PAST_DAYS);
+dateInput.max = jstDate(WEATHER_FUTURE_DAYS);
+
 function applyHour() {
-  // 2026-11-20 の日本時間（UTC+9）
+  const [y, mo, d] = (dateInput.value || jstDate()).split("-").map(Number);
   const v = Number(hourInput.value);
-  const utc = Date.UTC(2026, 10, 20, 0, 0, 0) + (v - 9) * 3600 * 1000;
+  const utc = Date.UTC(y, mo - 1, d) + (v - 9) * 3600 * 1000;  // 日本時間は UTC+9
   viewer.clock.currentTime = Cesium.JulianDate.fromDate(new Date(utc));
 }
 hourInput.addEventListener("input", applyHour);
+dateInput.addEventListener("change", applyHour);
 
 // 地面を照らす光の色と明るさを、太陽の高さに合わせる。
 // Cesium は地面の色に「光の色 ×（太陽の当たり方 + vertexShadowDarkness）」を掛ける。
@@ -1164,8 +1374,99 @@ function updateGroundLight() {
   scene.light.intensity = 1.0;
 }
 hourInput.addEventListener("input", updateGroundLight);
+dateInput.addEventListener("change", updateGroundLight);
 applyHour();
 updateGroundLight();
+
+// 実際の天気
+const realInput = document.getElementById("real");
+const weatherStatus = document.getElementById("weatherStatus");
+const REAL_SLIDERS = { coverage: "coverage", midCoverage: "midCoverage", highCoverage: "highCoverage", bottom: "bottom", wind: "wind" };
+
+function showWeatherStatus(text) {
+  weatherStatus.textContent = text;
+  weatherStatus.hidden = !text;
+}
+
+function setWeatherActive(on) {
+  if (weather.active !== on) {
+    weather.active = on;
+    if (on) viewer.creditDisplay.addStaticCredit(weather.credit);
+    else viewer.creditDisplay.removeStaticCredit(weather.credit);
+  }
+  // データで決まるスライダーは止めて、富士山の上の値を表示する。やめたら手で決めた値に戻す
+  for (const [id, key] of Object.entries(REAL_SLIDERS)) {
+    const input = document.getElementById(id);
+    input.disabled = on;
+    if (!on) {
+      input.value = state[key];
+      input.dispatchEvent(new Event("input"));
+    }
+  }
+  if (on) {
+    const n = weather.now;
+    const show = (id, value, text) => {
+      document.getElementById(id).value = value;
+      document.getElementById(`${id}Out`).textContent = text;
+    };
+    ["coverage", "midCoverage", "highCoverage"].forEach((id, l) =>
+      show(id, coverToParam(COVER_TABLES[l], n.cover[l]), `${Math.round(n.cover[l] * 100)}%`));
+    show("bottom", n.bottom, `${n.bottom.toLocaleString()} m`);
+    const speed = Math.hypot(...n.winds[0]);
+    show("wind", speed, `${speed.toFixed(0)} m/s`);
+  }
+  // 巻雲の筋は上層の風に沿わせる。手で決めるときは東西
+  const [hx, hy] = on ? weather.now.winds[2] : [1, 0];
+  const len = Math.hypot(hx, hy);
+  if (len > 1) Cesium.Cartesian2.fromElements(hx / len, hy / len, state.cirrusDir);
+  else Cesium.Cartesian2.fromElements(1, 0, state.cirrusDir);
+}
+
+// 選んでいる時刻の値をテクスチャとスライダーに反映する
+function applyWeatherHour() {
+  if (!realInput.checked || !weather.data) return;
+  const now = sampleWeather(weather.data, Number(hourInput.value));
+  if (!now) {
+    showWeatherStatus("この時刻のデータはまだありません");
+    setWeatherActive(false);
+    return;
+  }
+  weather.now = now;
+  weather.texture.copyFrom({ source: { width: WEATHER_N, height: WEATHER_N, arrayBufferView: now.bytes } });
+  showWeatherStatus("");
+  setWeatherActive(true);
+}
+
+async function loadWeather() {
+  weather.data = null;
+  if (!realInput.checked) {
+    showWeatherStatus("");
+    setWeatherActive(false);
+    return;
+  }
+  const date = dateInput.value;
+  let request = weather.cache.get(date);
+  if (!request) {
+    request = fetchWeather(date);
+    weather.cache.set(date, request);
+    request.catch(() => weather.cache.delete(date));  // 失敗したら次はもう一度読む
+  }
+  showWeatherStatus("天気を読み込んでいます…");
+  try {
+    const data = await request;
+    if (!realInput.checked || dateInput.value !== date) return;  // 待っているあいだに変わった
+    weather.data = data;
+    applyWeatherHour();
+  } catch (e) {
+    console.error(e);
+    if (!realInput.checked || dateInput.value !== date) return;
+    showWeatherStatus("天気を読み込めませんでした。時間をおいて試してください");
+    setWeatherActive(false);
+  }
+}
+realInput.addEventListener("change", loadWeather);
+dateInput.addEventListener("change", loadWeather);
+hourInput.addEventListener("input", applyWeatherHour);
 
 const qualitySelect = document.getElementById("quality");
 qualitySelect.addEventListener("change", () => {
