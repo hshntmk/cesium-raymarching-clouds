@@ -58,6 +58,8 @@
     <input id="density" type="range" min="0.1" max="3" step="0.05" value="1" /></label>
   <label title="東向きの風の速さ（見た目を分かりやすくするため実際より速め）。実際の天気のときは、低層（850 hPa）の実際の風の速さ">風 <output id="windOut"></output>
     <input id="wind" type="range" min="0" max="300" step="5" value="60" /></label>
+  <label title="海面の高さでの見通し距離。短いほど遠くの山や地面がかすむ。もやは低いところに多いので、高いところほど遠くまで見える。いちばん右にすると霞を描かない">見通し <output id="visibilityOut"></output>
+    <input id="visibility" type="range" min="10" max="210" step="5" value="60" /></label>
   <label title="雲を描く解像度とサンプル数。重いときは下げる">品質
     <select id="quality">
       <option value="low">低（1/4 解像度）</option>
@@ -411,14 +413,29 @@ const WEATHER_N = 96;
 const WEATHER_SPAN = 1200000;
 const WEATHER_BASE_MAX = 6000;  // テクスチャの a チャンネルに入れる雲底の上限 (m)
 
-const DENSITY_GLSL = /* glsl */ `
-uniform sampler2D noiseTex;
-uniform mat3 worldToEnu;
+// 光源と空の色。雲・地面の影・合成の段で使う
+const SKY_GLSL = /* glsl */ `
 // 光源。昼は太陽、夜は月（月明かりのほうが明るいとき）。どちらにするかと色は JS で決める
 uniform vec3 lightDir;         // 光源の方向（ENU, 単位ベクトル）
 uniform vec3 lightColor;       // 雲を照らす直接光の色
 uniform float sunHeight;       // 太陽の高さ（方向の上向き成分）。空の色に使う
 uniform vec3 moonSky;          // 月明かりで明るくなる分の空の色
+
+// 真上の空の色
+vec3 skyTopColor() {
+  return mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunHeight)) + moonSky;
+}
+
+// 視線 dir の方向に遠くを見たときの、空気の霞の色。光源の側ほど光の色に近づく
+vec3 airColor(vec3 dir, vec3 top) {
+  return mix(top, lightColor * 0.5 + top * 0.5, pow(max(dot(dir, lightDir), 0.0), 8.0)) * 1.1;
+}
+`;
+
+const DENSITY_GLSL = /* glsl */ `
+uniform sampler2D noiseTex;
+uniform mat3 worldToEnu;
+${SKY_GLSL}
 uniform float shadowStrength;  // 地面の影の濃さ（0 で影なし）
 uniform float densityScale;
 uniform float lowType;       // 低層の形。0: 層雲, 0.5: 層積雲, 1: 積雲
@@ -751,12 +768,12 @@ void main() {
   // --- 光源 ---
   toLight = lightDir;
   lightCol = lightColor;
-  skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunHeight)) + moonSky;
+  skyTop = skyTopColor();
   skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + lightCol * 0.06;
   cosT = dot(dir, toLight);
   // 前方散乱（銀の縁）と後方散乱を混ぜる
   phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3) * 4.0 * PI;
-  hazeColor = mix(skyTop, lightCol * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
+  hazeColor = airColor(dir, skyTop);
 
   // 画素ごとのずれはブルーノイズを画面に敷き詰めて決め、フレームごとに黄金比ずつ全体をずらす。
   // ブルーノイズは近い画素どうしで値が偏らないので、ざらつきが細かく均一になり、TAA で早く消える
@@ -928,16 +945,45 @@ void main() {
 }
 `;
 
+// 合成：地面を空気の霞に沈め、雲の影を落とし、雲を重ねる。霞は輪郭がずれないよう、画面と同じ解像度で計算する
 const compositeShader = /* glsl */ `
+${COMMON_GLSL}
+${SKY_GLSL}
 uniform sampler2D colorTexture;
 uniform sampler2D cloudTexture;
 uniform sampler2D shadowTexture;
-in vec2 v_textureCoordinates;
+uniform float hazeMie;  // 海面でのエアロゾル（もや）の消散係数 (1/m)。見通し距離から決める
+
+// 海面での空気分子の散乱係数 (1/m, 赤・緑・青)。青い光ほど散乱しやすいので、遠くの山は青くかすむ
+const vec3 RAYLEIGH = vec3(5.8e-6, 13.5e-6, 33.1e-6);
+const float RAYLEIGH_H = 8000.0;  // 空気分子が薄くなる高さの目安（スケールハイト）
+const float MIE_H = 1200.0;       // エアロゾルは地表近くに多い
+
+// 高度 h0 から h1 まで、距離 d をまっすぐ進むときの、密度 exp(-h/H) の空気の量（海面の密度で何 m 分か）
+float airColumn(float d, float h0, float h1, float H) {
+  float e0 = exp(-max(h0, 0.0) / H);
+  float dh = h1 - h0;
+  if (abs(dh) < 1.0) return d * e0;
+  return d * H * (e0 - exp(-max(h1, 0.0) / H)) / dh;
+}
+
 void main() {
-  vec4 scene = texture(colorTexture, v_textureCoordinates);
-  vec4 cloud = texture(cloudTexture, v_textureCoordinates);
-  float shadow = texture(shadowTexture, v_textureCoordinates).r;
-  out_FragColor = vec4(scene.rgb * shadow * cloud.a + cloud.rgb, scene.a);
+  vec2 uv = v_textureCoordinates;
+  vec4 scene = texture(colorTexture, uv);
+  vec4 cloud = texture(cloudTexture, uv);
+  float shadow = texture(shadowTexture, uv).r;
+  vec3 ground = scene.rgb * shadow;
+
+  vec3 dir = rayDir(uv);
+  float d = sceneDistance(uv, dir);
+  if (d < 1e11 && hazeMie >= 0.0) {
+    vec3 p = camPos + dir * d;
+    float h1 = length(p + vec3(0.0, 0.0, radius)) - radius;
+    vec3 tau = RAYLEIGH * airColumn(d, camAlt, h1, RAYLEIGH_H) + hazeMie * airColumn(d, camAlt, h1, MIE_H);
+    vec3 trans = exp(-tau);
+    ground = ground * trans + airColor(dir, skyTopColor()) * (1.0 - trans);
+  }
+  out_FragColor = vec4(ground * cloud.a + cloud.rgb, scene.a);
 }
 `;
 
@@ -1002,7 +1048,7 @@ const state = {
   cirrusDir: new Cesium.Cartesian2(1, 0),
   coverage: 0.55, lowType: 0.8, bottom: 1500, thickness: 1800,
   midCoverage: 0.3, highCoverage: 0.4,
-  density: 1, wind: 60,
+  density: 1, wind: 60, visibility: 60,
   quality: "mid",
   taa: true,
   shadows: true,
@@ -1087,6 +1133,13 @@ const cloudTop = () => (weather.active ? weather.now.baseMax : state.bottom) + s
 const midBottom = () => Math.max(MID_BOTTOM, cloudTop() + 400);
 const midTop = () => midBottom() + MID_THICKNESS;
 const highAlt = () => Math.max(HIGH_ALT, midTop() + 1500);
+
+// 見通し距離（km）から、海面でのエアロゾルの消散係数を決める。見通し距離は、緑の光が 2% まで弱まる距離
+// （Koschmieder の式 3.912 / 消散係数）で、空気分子の分を引いた残りをエアロゾルとする。200 km を超えたら霞なし（-1）
+function hazeMie(km) {
+  if (km > 200) return -1;
+  return Math.max(3.912 / (km * 1000) - 13.5e-6, 0);
+}
 
 function cameraUniforms() {
   return {
@@ -1206,7 +1259,16 @@ function createStage() {
   const compositeStage = new Cesium.PostProcessStage({
     name: `cloudComposite_${id}`,
     fragmentShader: compositeShader,
-    uniforms: { cloudTexture: taaStage.name, shadowTexture: shadowStage.name },
+    uniforms: {
+      ...cameraUniforms(),
+      cloudTexture: taaStage.name,
+      shadowTexture: shadowStage.name,
+      lightDir: () => light.dir,
+      lightColor: () => light.color,
+      sunHeight: () => light.sunHeight,
+      moonSky: () => light.moonSky,
+      hazeMie: () => hazeMie(state.visibility),
+    },
   });
   composite = scene.postProcessStages.add(
     new Cesium.PostProcessStageComposite({
@@ -1535,6 +1597,7 @@ bindSlider("bottom", "bottom", (v) => `${v.toLocaleString()} m`);
 bindSlider("thickness", "thickness", (v) => `${v.toLocaleString()} m`);
 bindSlider("density", "density", (v) => v.toFixed(2));
 bindSlider("wind", "wind", (v) => `${v} m/s`);
+bindSlider("visibility", "visibility", (v) => (v > 200 ? "霞なし" : `${v} km`));
 
 const hourInput = bindSlider("hour", null, (v) => {
   const h = Math.floor(v), m = Math.round((v - h) * 60);
