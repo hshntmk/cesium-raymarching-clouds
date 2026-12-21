@@ -36,10 +36,10 @@
   <label class="check" title="気象庁の MSM モデルの値（京都大学生存圏研究所の生存圏データベース）で雲を描く。日本とその周り（MSM の範囲）の雲量と雲底を場所ごとに使い、上空の風もデータから決める。日付ごとのデータは node tools/fetch-msm.mjs で data/msm に取り込んでおく">実際の天気
     <input id="real" type="checkbox" /></label>
   <div id="weatherStatus" hidden></div>
-  <label title="日本時間の日付。太陽の位置と、実際の天気の日付になる">日付
+  <label title="日本時間の日付。太陽と月の位置と、実際の天気の日付になる">日付
     <input id="date" type="date" /></label>
-  <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる">時刻 <output id="hourOut"></output>
-    <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
+  <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる。夜は月が出ていれば、満ち欠けに合わせた月明かりで照らす">時刻 <output id="hourOut"></output>
+    <input id="hour" type="range" min="0" max="23.9" step="0.1" value="15.5" /></label>
   <div class="sep"></div>
   <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合。実際の天気のときは雲の中心（見ている場所）の値">低層の雲量 <output id="coverageOut"></output>
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
@@ -356,7 +356,10 @@ float sceneDistance(vec2 uv, vec3 dir) {
   vec4 ec = czm_windowToEyeCoordinates(gl_FragCoord.xy, raw);
   float zDist = -ec.z / ec.w;
 #endif
-  return zDist / max(dot(dir, camForward), 1e-4);
+  float d = zDist / max(dot(dir, camForward), 1e-4);
+  // 月と太陽は地形と別に描かれ、その深度からは正しい距離にならない。地形も雲もない高さなら空として扱う
+  if (length(camPos + dir * d + vec3(0.0, 0.0, radius)) - radius > 60000.0) return 1e12;
+  return d;
 }
 
 // 高度 alt の点 p から dir 方向に進んだとき、高度 bottom〜top の球殻を通る区間 [tStart, tEnd]
@@ -411,6 +414,12 @@ const WEATHER_BASE_MAX = 6000;  // テクスチャの a チャンネルに入れ
 const DENSITY_GLSL = /* glsl */ `
 uniform sampler2D noiseTex;
 uniform mat3 worldToEnu;
+// 光源。昼は太陽、夜は月（月明かりのほうが明るいとき）。どちらにするかと色は JS で決める
+uniform vec3 lightDir;         // 光源の方向（ENU, 単位ベクトル）
+uniform vec3 lightColor;       // 雲を照らす直接光の色
+uniform float sunHeight;       // 太陽の高さ（方向の上向き成分）。空の色に使う
+uniform vec3 moonSky;          // 月明かりで明るくなる分の空の色
+uniform float shadowStrength;  // 地面の影の濃さ（0 で影なし）
 uniform float densityScale;
 uniform float lowType;       // 低層の形。0: 層雲, 0.5: 層積雲, 1: 積雲
 uniform vec3 windOffset;     // 層ごとに風で流れた量
@@ -588,13 +597,17 @@ ${DENSITY_GLSL}
 uniform vec2 subpixelJitter;  // フレームごとのサブピクセルのずれ（uv 単位）
 uniform float frameJitter;    // フレームごとのサンプル位置のずれ [0,1)
 uniform sampler2D blueNoiseTex;
+uniform vec3 moonDir;      // 月の方向（ENU）
+uniform vec3 sunDirection; // 太陽の方向（ENU）。月の満ち欠けの陰影に使う
+uniform vec2 moonLevel;    // x: 月の円盤の明るさ, y: 周りの光のにじみの明るさ（どちらも 0 なら描かない）
 
 const float BLUE_NOISE_SIZE = 64.0;
+const float MOON_RADIUS = 0.00454;  // 月の見かけの半径（ラジアン、約 0.26 度）
 const float SIGMA = 0.035;
 
 // 光源と空の色。main で1回だけ決める
-vec3 sunDir;
-vec3 sunColor;
+vec3 toLight;
+vec3 lightCol;
 vec3 skyTop;
 vec3 skyBottom;
 vec3 hazeColor;
@@ -627,11 +640,11 @@ vec4 marchLayer(vec3 dir, float tStart, float tEnd, int steps, float bottom, flo
     float dens = cloudDensity(p, true);
     if (dens <= 0.0) continue;
 
-    // 太陽方向への光学的厚さ
+    // 光源（太陽か月）の方向への光学的厚さ
     float od = 0.0;
     for (int j = 0; j < LIGHT_STEPS; j++) {
       float lj = float(j) + jitter;
-      vec3 lp = p + sunDir * lightStep * lj * (1.0 + float(j) * 0.4);
+      vec3 lp = p + toLight * lightStep * lj * (1.0 + float(j) * 0.4);
       od += cloudDensity(lp, j < 2) * lightStep * (1.0 + float(j) * 0.4);
     }
     // 多重散乱の近似（Wrenninge）
@@ -645,7 +658,7 @@ vec4 marchLayer(vec3 dir, float tStart, float tEnd, int steps, float bottom, flo
     float powder = 1.0 - exp(-dens * 4.0);
     float h = clamp((altitudeOf(p) - bottom) / (top - bottom), 0.0, 1.0);
     vec3 ambient = mix(skyBottom, skyTop, h) * (0.6 + 0.4 * h);
-    vec3 lum = sunColor * sunTerm * phase * mix(1.0, powder, 0.5) + ambient;
+    vec3 lum = lightCol * sunTerm * phase * mix(1.0, powder, 0.5) + ambient;
 
     float tr = exp(-dens * SIGMA * dt);
     L += T * lum * (1.0 - tr);
@@ -666,10 +679,30 @@ vec4 cirrusLayer(vec3 dir, float t) {
   vec3 up = normalize(p + vec3(0.0, 0.0, radius));
   float mu = max(abs(dot(dir, up)), 0.08);
   float a = 1.0 - exp(-c * CIRRUS_DEPTH / mu);
-  // 氷の粒は前方へ強く散乱するので、太陽の近くの巻雲は明るく光る
+  // 氷の粒は前方へ強く散乱するので、太陽（夜は月）の近くの巻雲は明るく光る
   float ph = min(mix(hg(cosT, 0.8), hg(cosT, -0.2), 0.3) * 4.0 * PI, 8.0);
-  vec3 lum = sunColor * ph * 0.7 + skyTop * 1.1 + 0.04;
+  vec3 lum = lightCol * ph * 0.7 + skyTop * 1.1 + 0.04;
   return vec4(lum * a, 1.0 - a);
+}
+
+// 空に見える月。太陽に照らされた側だけを明るくして満ち欠けを出し、周りに光のにじみを足す。
+// 雲の後ろにあるので、雲の透過率を掛けて重ねる
+vec3 moonEmission(vec3 dir) {
+  if (moonLevel.x + moonLevel.y <= 0.0) return vec3(0.0);
+  float c = dot(dir, moonDir);
+  if (c <= 0.0) return vec3(0.0);
+  vec3 off = dir - moonDir * c;      // 月の中心から見た、視線のずれ（小さい角度ではほぼ角度そのもの）
+  float a = length(off);
+  float r = a / MOON_RADIUS;
+  vec3 col = vec3(0.0);
+  if (r < 1.0) {
+    // 円盤上の点の、球としての法線（-moonDir が地球側）
+    vec3 n = off / MOON_RADIUS - moonDir * sqrt(max(1.0 - r * r, 0.0));
+    float lit = smoothstep(-0.05, 0.1, dot(n, sunDirection));
+    col = vec3(1.0, 0.97, 0.9) * lit * (0.85 + 0.15 * sqrt(max(1.0 - r * r, 0.0))) * smoothstep(1.0, 0.85, r) * moonLevel.x;
+  }
+  col += vec3(0.55, 0.62, 0.8) * moonLevel.y * (exp(-a / 0.02) * 0.45 + exp(-a / 0.1) * 0.08);
+  return col;
 }
 
 // 遠くの雲は空気の層に霞ませる。scale は霞む距離の目安
@@ -700,8 +733,9 @@ void main() {
   if (highCoverage > 0.0 && sheetHit(camPos, camAlt, dir, highAlt, s) && s < sceneT) {
     start[n] = s; end[n] = s; kind[n] = 2; n++;
   }
+  vec3 moon = sceneT > 1e11 ? moonEmission(dir) : vec3(0.0);
   if (n == 0) {
-    out_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    out_FragColor = vec4(moon, 1.0);
     return;
   }
   for (int i = 0; i < 2; i++) {
@@ -715,16 +749,14 @@ void main() {
   }
 
   // --- 光源 ---
-  sunDir = normalize(worldToEnu * czm_sunDirectionWC);
-  float sunH = sunDir.z;
-  sunColor = mix(vec3(1.0, 0.42, 0.16), vec3(1.0, 0.96, 0.9), smoothstep(0.0, 0.35, sunH))
-           * smoothstep(-0.06, 0.03, sunH) * 1.6;
-  skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunH));
-  skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + sunColor * 0.06;
-  cosT = dot(dir, sunDir);
+  toLight = lightDir;
+  lightCol = lightColor;
+  skyTop = mix(vec3(0.10, 0.11, 0.16), vec3(0.50, 0.60, 0.76), smoothstep(-0.08, 0.35, sunHeight)) + moonSky;
+  skyBottom = skyTop * vec3(0.55, 0.55, 0.6) + lightCol * 0.06;
+  cosT = dot(dir, toLight);
   // 前方散乱（銀の縁）と後方散乱を混ぜる
   phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3) * 4.0 * PI;
-  hazeColor = mix(skyTop, sunColor * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
+  hazeColor = mix(skyTop, lightCol * 0.5 + skyTop * 0.5, pow(max(cosT, 0.0), 8.0)) * 1.1;
 
   // 画素ごとのずれはブルーノイズを画面に敷き詰めて決め、フレームごとに黄金比ずつ全体をずらす。
   // ブルーノイズは近い画素どうしで値が偏らないので、ざらつきが細かく均一になり、TAA で早く消える
@@ -749,6 +781,7 @@ void main() {
     T *= c.a;
     if (T < 0.01) break;
   }
+  L += T * moon;
 
   // NaN が 1 画素でも出ると、TAA の履歴を通じて画面全体に広がるので捨てておく
   vec4 result = vec4(L, T);
@@ -835,7 +868,7 @@ void main() {
 }
 `;
 
-// 地面に落ちる雲の影。地面の点から太陽に向かって雲の層を通り、雲の厚さを足し合わせる。
+// 地面に落ちる雲の影。地面の点から光源（太陽か月）に向かって雲の層を通り、雲の厚さを足し合わせる。
 // 細部の侵食は省くので、影の輪郭は雲よりやわらかくなる
 const SHADOW_STEPS = 16;
 const shadowShader = /* glsl */ `
@@ -844,16 +877,16 @@ ${COMMON_GLSL}
 ${DENSITY_GLSL}
 uniform float shadowEnabled;
 
-// 点 p から太陽の方へ、高度 bottom〜top の層を steps 歩で進んだときの雲の厚さ
-float layerDepth(vec3 p, float alt, vec3 sunDir, float bottom, float top, int steps) {
+// 点 p から光源の方へ、高度 bottom〜top の層を steps 歩で進んだときの雲の厚さ
+float layerDepth(vec3 p, float alt, vec3 toLight, float bottom, float top, int steps) {
   float tStart, tEnd;
-  if (!shellSegment(p, alt, sunDir, bottom, top, tStart, tEnd)) return 0.0;
+  if (!shellSegment(p, alt, toLight, bottom, top, tStart, tEnd)) return 0.0;
   tEnd = min(tEnd, tStart + 30000.0);
   float dt = (tEnd - tStart) / float(steps);
   float od = 0.0;
   for (int i = 0; i < SHADOW_STEPS; i++) {
     if (i >= steps) break;
-    od += cloudDensity(p + sunDir * (tStart + (float(i) + 0.5) * dt), false) * dt;
+    od += cloudDensity(p + toLight * (tStart + (float(i) + 0.5) * dt), false) * dt;
   }
   return od;
 }
@@ -867,23 +900,21 @@ void main() {
   float dist = sceneDistance(uv, dir);
   if (dist > 1e11) return;  // 空
 
-  vec3 sunDir = normalize(worldToEnu * czm_sunDirectionWC);
-  if (sunDir.z < -0.02) return;  // 日が沈んでいる
+  if (shadowStrength <= 0.0) return;  // 光源が沈んでいるか、月明かりが弱い
 
   vec3 p = camPos + dir * dist;
   float alt = altitudeOf(p);
   float od = 0.0;
-  if (coverage > 0.0) od += layerDepth(p, alt, sunDir, cloudBottom, cloudTop, SHADOW_STEPS);
-  if (midCoverage > 0.0) od += layerDepth(p, alt, sunDir, midBottom, midTop, SHADOW_STEPS / 2);
+  if (coverage > 0.0) od += layerDepth(p, alt, lightDir, cloudBottom, cloudTop, SHADOW_STEPS);
+  if (midCoverage > 0.0) od += layerDepth(p, alt, lightDir, midBottom, midTop, SHADOW_STEPS / 2);
   float trans = exp(-od * 0.035 * 0.5);
   // 巻雲は薄いので、影もごく薄い
   float t;
-  if (highCoverage > 0.0 && sheetHit(p, alt, sunDir, highAlt, t)) {
-    trans *= mix(1.0, exp(-cirrusDensity(p + sunDir * t) * CIRRUS_DEPTH / max(sunDir.z, 0.1)), 0.5);
+  if (highCoverage > 0.0 && sheetHit(p, alt, lightDir, highAlt, t)) {
+    trans *= mix(1.0, exp(-cirrusDensity(p + lightDir * t) * CIRRUS_DEPTH / max(lightDir.z, 0.1)), 0.5);
   }
-  // 影の中でも空からの光は届くので、真っ黒にはしない。日が低いときは影を弱める
-  float strength = smoothstep(-0.02, 0.1, sunDir.z);
-  float lit = mix(1.0, mix(0.35, 1.0, trans), strength);
+  // 影の中でも空からの光は届くので、真っ黒にはしない。光源が低いときや月明かりは影を弱める
+  float lit = mix(1.0, mix(0.35, 1.0, trans), shadowStrength);
   if (isnan(lit)) lit = 1.0;
   out_FragColor = vec4(lit, lit, lit, 1.0);
 }
@@ -1093,6 +1124,11 @@ function densityUniforms() {
     weatherMean: () => weather.mean,
     realWeather: () => (weather.active ? 1.0 : 0.0),
     lowThickness: () => state.thickness,
+    lightDir: () => light.dir,
+    lightColor: () => light.color,
+    sunHeight: () => light.sunHeight,
+    moonSky: () => light.moonSky,
+    shadowStrength: () => light.shadowStrength,
   };
 }
 
@@ -1117,6 +1153,9 @@ function createStage() {
       ...cameraUniforms(),
       ...densityUniforms(),
       blueNoiseTex: blueNoiseCanvas,
+      moonDir: () => light.moonDir,
+      sunDirection: () => light.sunDir,
+      moonLevel: () => light.moonLevel,
       subpixelJitter: () => state.subpixelJitter,
       frameJitter: () => state.frameJitter,
     },
@@ -1515,37 +1554,99 @@ function applyHour() {
 hourInput.addEventListener("input", applyHour);
 dateInput.addEventListener("change", applyHour);
 
-// 地面を照らす光の色と明るさを、太陽の高さに合わせる。
-// Cesium は地面の色に「光の色 ×（太陽の当たり方 + vertexShadowDarkness）」を掛ける。
-// 色の式は雲の段の sunColor と同じにして、雲と地面の色合いをそろえている
+// ===== 太陽と月の光 =====
+// 昼は太陽、夜は月を光源にする。雲・地面の影・地面に、同じ光源の方向と色を使う。
+// 雲の段の光の計算は光源1つ分なので、太陽と月のうち明るいほうだけを使う。入れ替わるのは、
+// 日が沈んで太陽の光がほとんどなくなったころ
 const smoothstep = (a, b, x) => {
   const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
   return t * t * (3 - 2 * t);
 };
 const mix3 = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
-const NIGHT_LIGHT = [0.22, 0.26, 0.4];  // 夜は空のほのかな光だけ
+const luminance = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+const SUN_LOW = [1.0, 0.42, 0.16];   // 地平線近くの太陽の色
+const SUN_HIGH = [1.0, 0.96, 0.9];   // 高い太陽の色
+// 満月が高く昇ったときの、雲を照らす月明かりの色。実際の月明かりは太陽の 40 万分の 1 ほどだが、
+// 夜でも雲の形が見えるよう、太陽の 1/4 ほどの明るさにしている。少し青くしたのは、暗いところで
+// 人の目には青っぽく見えるため
+const MOON_HIGH = [0.36, 0.42, 0.55];
+const MOON_LOW = [0.5, 0.4, 0.3];    // 地平線近くの月は、太陽と同じく赤みを帯びる
+const NIGHT_LIGHT = [0.22, 0.26, 0.4];  // 地面に残る、夜空のほのかな光
 
-function sunHeight(time) {
+const light = {
+  dir: new Cesium.Cartesian3(0, 0, 1),   // 光源の方向（ENU）
+  color: new Cesium.Cartesian3(),        // 雲を照らす直接光の色
+  sunHeight: 0,
+  moonSky: new Cesium.Cartesian3(),
+  shadowStrength: 0,
+  moonDir: new Cesium.Cartesian3(0, 0, -1),  // 空に描く月の方向（ENU）
+  sunDir: new Cesium.Cartesian3(0, 0, 1),
+  moonLevel: new Cesium.Cartesian2(),       // 空に描く月の円盤と、周りのにじみの明るさ
+};
+// Cesium の月は小さく暗く描かれるので、雲の段で描く月に置き換える
+scene.moon.show = false;
+// 地面の光。Cesium の既定の太陽の光をやめて、方向を自分で決める光にする。
+// Cesium は地面の色に「光の色 ×（光の当たり方 + vertexShadowDarkness）」を掛ける
+scene.light = new Cesium.DirectionalLight({ direction: new Cesium.Cartesian3(0, 0, -1) });
+// 空と大気の色は、月が光源のときも太陽から決める（光源に合わせると、夜に月の方向が昼の空になる）
+scene.globe.dynamicAtmosphereLightingFromSun = true;
+
+function updateLights() {
+  const time = viewer.clock.currentTime;
   const toFixed = Cesium.Transforms.computeIcrfToFixedMatrix(time)
     ?? Cesium.Transforms.computeTemeToPseudoFixedMatrix(time);
-  const inertial = Cesium.Simon1994PlanetaryPositions.computeSunPositionInEarthInertialFrame(time);
-  const fixed = Cesium.Matrix3.multiplyByVector(toFixed, inertial, new Cesium.Cartesian3());
-  const enu = Cesium.Matrix3.multiplyByVector(worldToEnu3, fixed, new Cesium.Cartesian3());
-  return Cesium.Cartesian3.normalize(enu, enu).z;
-}
+  const toWC = (inertial) => Cesium.Matrix3.multiplyByVector(toFixed, inertial, new Cesium.Cartesian3());
+  const sunWC = Cesium.Cartesian3.normalize(
+    toWC(Cesium.Simon1994PlanetaryPositions.computeSunPositionInEarthInertialFrame(time)), new Cesium.Cartesian3());
+  // 月は近いので、地球の中心からではなく雲の中心から見た方向にする（最大で約 1 度ずれる）
+  const moonWC = toWC(Cesium.Simon1994PlanetaryPositions.computeMoonPositionInEarthInertialFrame(time));
+  Cesium.Cartesian3.subtract(moonWC, Cesium.Cartesian3.fromDegrees(anchor.lon, anchor.lat, 0), moonWC);
+  Cesium.Cartesian3.normalize(moonWC, moonWC);
+  const sun = Cesium.Matrix3.multiplyByVector(worldToEnu3, sunWC, new Cesium.Cartesian3());
+  const moon = Cesium.Matrix3.multiplyByVector(worldToEnu3, moonWC, new Cesium.Cartesian3());
 
-function updateGroundLight() {
-  const h = sunHeight(viewer.clock.currentTime);
-  const day = smoothstep(-0.06, 0.03, h);
-  const sun = mix3([1.0, 0.42, 0.16], [1.0, 0.96, 0.9], smoothstep(0.0, 0.35, h));
-  const [r, g, b] = mix3(NIGHT_LIGHT, sun, day);
-  scene.light.color = new Cesium.Color(r, g, b, 1.0);
+  // 太陽。色の式は以前の雲の段と同じ
+  const day = smoothstep(-0.06, 0.03, sun.z);
+  const sunTint = mix3(SUN_LOW, SUN_HIGH, smoothstep(0.0, 0.35, sun.z));
+  const sunColor = sunTint.map((v) => v * day * 1.6);
+
+  // 月。位相角 i（月から見た太陽と地球の角度）が 0 度で満月、180 度で新月。
+  // 明るさは半月で満月の 1/10 ほどまで落ちる（Allen の等級の式）
+  const elongation = Math.acos(Math.min(Math.max(Cesium.Cartesian3.dot(sunWC, moonWC), -1), 1));
+  const i = 180 - Cesium.Math.toDegrees(elongation);
+  const brightness = Math.pow(10, -0.4 * (0.026 * i + 4e-9 * i ** 4));
+  const moonUp = smoothstep(-0.02, 0.06, moon.z);
+  const moonTint = mix3(MOON_LOW, MOON_HIGH, smoothstep(0.0, 0.3, moon.z));
+  const moonColor = moonTint.map((v) => v * brightness * moonUp * (1 - day));
+
+  const useMoon = luminance(moonColor) > luminance(sunColor);
+  Cesium.Cartesian3.clone(useMoon ? moon : sun, light.dir);
+  Cesium.Cartesian3.fromArray(useMoon ? moonColor : sunColor, 0, light.color);
+  light.sunHeight = sun.z;
+  Cesium.Cartesian3.fromArray(moonColor.map((v) => v * 0.25), 0, light.moonSky);
+  // 月明かりの影は、満月でも日中より弱くする
+  light.shadowStrength = useMoon
+    ? smoothstep(-0.02, 0.1, moon.z) * Math.min(brightness, 1) * (1 - day) * 0.8
+    : smoothstep(-0.02, 0.1, sun.z);
+
+  // 空に描く月。昼は空が明るいので薄くする
+  Cesium.Cartesian3.clone(moon, light.moonDir);
+  Cesium.Cartesian3.clone(sun, light.sunDir);
+  const moonVisible = smoothstep(-0.01, 0.01, moon.z) * (1 - 0.85 * day);
+  light.moonLevel.x = moonVisible;
+  light.moonLevel.y = moonVisible * brightness * (1 - day);
+
+  scene.light.direction = Cesium.Cartesian3.negate(useMoon ? moonWC : sunWC, new Cesium.Cartesian3());
+  const ground = useMoon
+    ? NIGHT_LIGHT.map((v, k) => v + moonColor[k] * 0.8)
+    : mix3(NIGHT_LIGHT, sunTint, day);
+  scene.light.color = new Cesium.Color(ground[0], ground[1], ground[2], 1.0);
   scene.light.intensity = 1.0;
 }
-hourInput.addEventListener("input", updateGroundLight);
-dateInput.addEventListener("change", updateGroundLight);
+hourInput.addEventListener("input", updateLights);
+dateInput.addEventListener("change", updateLights);
 applyHour();
-updateGroundLight();
+updateLights();
 
 // 実際の天気
 const realInput = document.getElementById("real");
@@ -1699,7 +1800,7 @@ function moveAnchor(lon, lat) {
   setAnchorFrame(lon, lat);
   state.historyFrames = 0;  // 座標が変わるので、前フレームの結果は使えない
   updateTexelLonLat();
-  updateGroundLight();
+  updateLights();
   refreshWeather();
 }
 
