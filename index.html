@@ -1603,7 +1603,11 @@ function refreshWeather() {
   weather.now = now;
   Cesium.Cartesian4.fromArray(now.mean, 0, weather.mean);
   weather.texture.copyFrom({ source: { width: WEATHER_N, height: WEATHER_N, arrayBufferView: now.bytes } });
-  showWeatherStatus("");
+  // 日ごとのファイルがまだなく、最新の予報から取り込んだ時刻
+  const { hour, t } = weather.frames;
+  const used = t > 0 ? [Math.floor(hour), Math.floor(hour) + 1] : [Math.floor(hour)];
+  const forecast = used.some((h) => weather.day.forecast?.includes(h));
+  showWeatherStatus(forecast ? "この時刻は予報値です" : "");
   setWeatherActive(true);
 }
 

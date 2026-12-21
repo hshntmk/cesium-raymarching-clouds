@@ -11,6 +11,8 @@
 //   day.json        画像の格子、書き出した時刻、上空の風（約 1 度間隔、3 時間ごと）
 //
 // 日本時間の1日（0〜23時）は UTC の前日 15時〜当日 14時なので、UTC の2日分のファイルを読む。
+// UTC の日ごとのファイルは、その日が終わってから置かれる。まだない時刻は最新1週間の予報から読み、
+// day.json の forecast に記録する。日ごとのファイルが置かれたあとで取り込み直すと、置き換わる。
 // 地表面データは範囲全体を読むので、1日分で 90MB ほどの通信になる。
 
 import fs from "node:fs/promises";
@@ -109,14 +111,54 @@ async function runLimited(tasks) {
   return results;
 }
 
-// UTC の日付 d（Date）のファイル。なければ null
-async function openFile(kind, d) {
-  const y = d.getUTCFullYear();
-  const md = String(d.getUTCMonth() + 1).padStart(2, "0") + String(d.getUTCDate()).padStart(2, "0");
-  const url = `${BASE}/${kind}/${y}/${md}.nc`;
-  const head = await fetchRange(url, 0, 65535);
-  if (!head) return null;
-  return { url, ...parseHeader(head) };
+// ===== どのファイルのどの時刻を読むか =====
+// 解析値を中心に再構成した日ごとのファイル（netcdf/MSM-S/<年>/<月日>.nc）を使う。
+// それがまだ置かれていない日は、最新1週間の予報（latest/<年月日>/MSM<年月日時>S.nc）から、
+// その時刻より前で最も新しい初期時刻の予報値を使う
+const LATEST = "https://database.rish.kyoto-u.ac.jp/arch/jmadata/data/gpv/latest";
+const MAX_LEAD = 33;  // 予報のファイルに入っている時間（初期時刻から何時間後まで）
+const pad2 = (n) => String(n).padStart(2, "0");
+const ymd = (d) => `${d.getUTCFullYear()}${pad2(d.getUTCMonth() + 1)}${pad2(d.getUTCDate())}`;
+
+const files = new Map();  // URL → ファイルを開く処理（Promise）。なければ null
+function openFile(url) {
+  if (!files.has(url)) {
+    files.set(url, fetchRange(url, 0, 65535).then((head) => (head ? { url, ...parseHeader(head) } : null)));
+  }
+  return files.get(url);
+}
+
+const listings = new Map();  // UTC の日付 → その日の予報の初期時刻（Date）の一覧
+function latestInits(day) {
+  const key = ymd(day);
+  if (!listings.has(key)) {
+    listings.set(key, fetch(`${LATEST}/${key}/`).then(async (res) => {
+      if (!res.ok) return [];
+      const names = (await res.text()).match(/MSM\d{10}S\.nc/g) ?? [];
+      return [...new Set(names)].map((n) => new Date(Date.UTC(+n.slice(3, 7), +n.slice(7, 9) - 1, +n.slice(9, 11), +n.slice(11, 13))));
+    }));
+  }
+  return listings.get(key);
+}
+
+// UTC の正時 time（Date）の値がある { file, t（時刻の添字）, forecast }。kind は "S"（地表面）か "P"（気圧面）。なければ null
+async function locate(kind, time) {
+  const step = kind === "S" ? 1 : 3;  // ファイルの時刻の間隔
+  const h = time.getUTCHours();
+  if (h % step) return null;
+  const archive = await openFile(`${BASE}/MSM-${kind}/${time.getUTCFullYear()}/${ymd(time).slice(4)}.nc`);
+  if (archive) return { file: archive, t: h / step, forecast: false };
+  const prevDay = new Date(time.getTime() - 86400e3);
+  const inits = [...(await latestInits(prevDay)), ...(await latestInits(time))]
+    .filter((init) => init <= time)
+    .sort((a, b) => b - a);
+  for (const init of inits) {
+    const lead = (time - init) / 3600e3;
+    if (lead > MAX_LEAD) break;
+    const file = await openFile(`${LATEST}/${ymd(init)}/MSM${ymd(init)}${pad2(init.getUTCHours())}${kind}.nc`);
+    if (file && lead / step < file.vars.u.shape[0]) return { file, t: lead / step, forecast: true };
+  }
+  return null;
 }
 
 // 変数 name の、先頭の添字 lead（time や time,p）の面全体を読み、物理量の配列にする
@@ -264,10 +306,12 @@ const axis = (arr, step) => ({ start: Math.round(arr[0] * 1e4) / 1e4, step: Math
 async function fetchDay(date) {
   const day = new Date(`${date}T00:00:00Z`);
   if (Number.isNaN(day.getTime())) throw new Error("日付が読めません");
-  const prev = new Date(day.getTime() - 86400e3);
+  // 日本時間 h 時の UTC
+  const utc = (h) => new Date(day.getTime() + (h - 9) * 3600e3);
 
-  const sFiles = await Promise.all([openFile("MSM-S", prev), openFile("MSM-S", day)]);
-  const sRef = sFiles.find(Boolean);
+  // 日本時間 0〜23 時の地表面のファイル
+  const sLocs = await Promise.all(Array.from({ length: 24 }, (_, h) => locate("S", utc(h))));
+  const sRef = sLocs.find(Boolean)?.file;
   if (!sRef) throw new Error("MSM-S のファイルがありません");
   const dir = path.join(OUT_DIR, date);
   await fs.mkdir(dir, { recursive: true });
@@ -277,16 +321,16 @@ async function fetchDay(date) {
   const nlatS = latS.length, nlonS = lonS.length;
   const lonAxis = axis(lonS, 2), latAxis = axis(latS, 2);
   const grid = { lon0: lonAxis.start, dlon: lonAxis.step, lat0: latAxis.start, dlat: latAxis.step, width: (nlonS + 1) / 2, height: (nlatS + 1) / 2 };
-  const hours = [];
+  const hours = [], forecast = [];
   for (let h = 0; h < 24; h++) {
-    // 日本時間 h 時 → 前日のファイルの 15〜23 時、当日のファイルの 0〜14 時
-    const [file, t] = h < 9 ? [sFiles[0], h + 15] : [sFiles[1], h - 9];
-    const png = path.join(dir, `${String(h).padStart(2, "0")}.png`);
-    if (!file) {
+    const loc = sLocs[h];
+    const png = path.join(dir, `${pad2(h)}.png`);
+    if (!loc) {
       await fs.rm(png, { force: true });
       continue;
     }
-    const slices = await runLimited(S_VARS.map((v) => () => readSlice(file, v, [t])));
+    if (loc.forecast) forecast.push(h);
+    const slices = await runLimited(S_VARS.map((v) => () => readSlice(loc.file, v, [loc.t])));
     const f = Object.fromEntries(S_VARS.map((v, k) => [v, slices[k]]));
     const img = makeImage(f, nlonS, nlatS);
     await fs.writeFile(png, encodePng(img.rgba, img.width, img.height));
@@ -296,8 +340,9 @@ async function fetchDay(date) {
   process.stdout.write("\r");
 
   // ---- 気圧面（3時間ごと）の風。WIND_STEP おきの格子点で取り出す ----
-  const pFiles = await Promise.all([openFile("MSM-P", prev), openFile("MSM-P", day)]);
-  const pRef = pFiles.find(Boolean);
+  // 日本時間 0, 3, …, 24 時（24 は翌日の 0 時）
+  const pLocs = await Promise.all(Array.from({ length: 9 }, (_, k) => locate("P", utc(k * 3))));
+  const pRef = pLocs.find(Boolean)?.file;
   let wind = null;
   if (pRef) {
     const latP = pRef.coord("lat"), lonP = pRef.coord("lon"), levels = pRef.coord("p");
@@ -305,17 +350,15 @@ async function fetchDay(date) {
     const rows = [], cols = [];
     for (let j = 0; j < latP.length; j += WIND_STEP) rows.push(j);
     for (let i = 0; i < nlonP; i += WIND_STEP) cols.push(i);
-    // 日本時間 0, 3, …, 24 時（UTC 前日 15 時〜当日 15 時）→ [ファイル, 時刻の添字]
-    const times = Array.from({ length: 9 }, (_, k) => (k < 3 ? [pFiles[0], k + 5] : [pFiles[1], k - 3]));
     const tasks = [];
     for (const level of WIND_LEVELS) {
       const kp = levels.indexOf(level);
       if (kp < 0) throw new Error(`${level} hPa がありません`);
-      times.forEach(([file, t], k) => {
+      pLocs.forEach((loc, k) => {
         for (const v of ["u", "v"]) {
           tasks.push(async () => {
-            if (!file) return { level, k, v, values: null };
-            const s = await readSlice(file, v, [t, kp]);
+            if (!loc) return { level, k, v, values: null };
+            const s = await readSlice(loc.file, v, [loc.t, kp]);
             const values = rows.flatMap((j) => cols.map((i) => {
               const x = s[j * nlonP + i];
               return Math.abs(x) < 150 ? round1(x) : null;
@@ -329,7 +372,7 @@ async function fetchDay(date) {
     wind = {
       lon0: lonW.start, dlon: lonW.step, lat0: latW.start, dlat: latW.step,
       width: cols.length, height: rows.length,
-      hours: times.map((_, k) => k * 3),  // 日本時間。24 は翌日の 0 時
+      hours: pLocs.map((_, k) => k * 3),  // 日本時間。24 は翌日の 0 時
       levels: WIND_LEVELS,
       // [高さ][時刻] に、北の行から順に東西に並べた値（m/s）。その時刻のファイルがなければ null
       u: WIND_LEVELS.map(() => []),
@@ -344,10 +387,11 @@ async function fetchDay(date) {
     grid,       // 画像の左上の画素の経度・緯度と、画素の間隔（緯度は北から南へ進むので負）
     baseMax: BASE_MAX,
     hours,      // 画像がある時刻（日本時間）
+    forecast,   // そのうち、日ごとのファイルがまだなく、最新の予報の値を使った時刻
     wind,
   };
   await fs.writeFile(path.join(dir, "day.json"), JSON.stringify(meta));
-  return { dir, hours };
+  return { dir, hours, forecast };
 }
 
 // ===== 実行 =====
@@ -358,9 +402,11 @@ if (!dates.length || dates.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d))) {
 }
 for (const date of dates) {
   try {
-    const { dir, hours } = await fetchDay(date);
-    const missing = 24 - hours.length;
-    console.log(`${date}: ${path.relative(process.cwd(), dir)} に書き出しました${missing ? `（${missing} 時間分はデータがありません）` : ""}`);
+    const { dir, hours, forecast } = await fetchDay(date);
+    const notes = [];
+    if (forecast.length) notes.push(`${forecast.length} 時間分は予報値`);
+    if (hours.length < 24) notes.push(`${24 - hours.length} 時間分はデータがありません`);
+    console.log(`${date}: ${path.relative(process.cwd(), dir)} に書き出しました${notes.length ? `（${notes.join("、")}）` : ""}`);
   } catch (e) {
     console.error(`${date}: ${e.message}`);
     process.exitCode = 1;
