@@ -33,7 +33,7 @@
 <body>
 <div id="cesiumContainer"></div>
 <div id="panel">
-  <label class="check" title="気象庁の MSM モデルの値（京都大学生存圏研究所の生存圏データベース）で雲を描く。富士山の周り 400 km 四方の雲量と雲底を場所ごとに使い、上空の風もデータから決める。日付ごとのデータは node tools/fetch-msm.mjs で data/msm に取り込んでおく">実際の天気
+  <label class="check" title="気象庁の MSM モデルの値（京都大学生存圏研究所の生存圏データベース）で雲を描く。日本とその周り（MSM の範囲）の雲量と雲底を場所ごとに使い、上空の風もデータから決める。日付ごとのデータは node tools/fetch-msm.mjs で data/msm に取り込んでおく">実際の天気
     <input id="real" type="checkbox" /></label>
   <div id="weatherStatus" hidden></div>
   <label title="日本時間の日付。太陽の位置と、実際の天気の日付になる">日付
@@ -41,17 +41,17 @@
   <label title="日本時間。太陽の高さに合わせて、雲と地面の明るさや色が変わる">時刻 <output id="hourOut"></output>
     <input id="hour" type="range" min="4" max="20" step="0.1" value="15.5" /></label>
   <div class="sep"></div>
-  <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合。実際の天気のときは富士山の上の値">低層の雲量 <output id="coverageOut"></output>
+  <label title="低い空の雲（積雲・層積雲・層雲）が空を占める割合。実際の天気のときは雲の中心（見ている場所）の値">低層の雲量 <output id="coverageOut"></output>
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
   <label title="低層の雲の形。左ほど低く平たく広がる層雲、右ほど盛り上がる積雲。場所によって少しずつ変わる">低層の形 <output id="lowTypeOut"></output>
     <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
-  <label title="低層の雲の下端の高さ（楕円体高）。実際の天気のときは、地上の気温と露点から場所ごとに見積もり、富士山の上の値を表示する">雲底 <output id="bottomOut"></output>
+  <label title="低層の雲の下端の高さ（楕円体高）。実際の天気のときは、地上の気温と露点から場所ごとに見積もり、雲の中心の値を表示する">雲底 <output id="bottomOut"></output>
     <input id="bottom" type="range" min="200" max="6000" step="50" value="1500" /></label>
   <label title="低層の雲の層の厚さ">厚さ <output id="thicknessOut"></output>
     <input id="thickness" type="range" min="300" max="6000" step="50" value="1800" /></label>
-  <label title="高さ 4.5 km あたりの、小さな塊が並ぶ雲（高積雲）の量。実際の天気のときは富士山の上の値">中層の雲量 <output id="midCoverageOut"></output>
+  <label title="高さ 4.5 km あたりの、小さな塊が並ぶ雲（高積雲）の量。実際の天気のときは雲の中心の値">中層の雲量 <output id="midCoverageOut"></output>
     <input id="midCoverage" type="range" min="0" max="1" step="0.01" value="0.3" /></label>
-  <label title="高さ 9 km あたりの、すじ状の薄い雲（巻雲）の量。実際の天気のときは富士山の上の値">上層の雲量 <output id="highCoverageOut"></output>
+  <label title="高さ 9 km あたりの、すじ状の薄い雲（巻雲）の量。実際の天気のときは雲の中心の値">上層の雲量 <output id="highCoverageOut"></output>
     <input id="highCoverage" type="range" min="0" max="1" step="0.01" value="0.4" /></label>
   <div class="sep"></div>
   <label title="雲の濃さ。上げるほど光を通しにくくなる">濃さ <output id="densityOut"></output>
@@ -76,7 +76,8 @@
 const ION_TOKEN = "";
 if (ION_TOKEN) Cesium.Ion.defaultAccessToken = ION_TOKEN;
 
-// 雲を置く基準点（富士山）。雲はこの点を中心にした球殻として計算する。
+// 雲の中心の初期値（富士山）。雲はこの点で地球に接する球殻として計算する。
+// カメラを動かして見ている場所が離れたら、中心をそこへ移す（moveAnchor）
 const ORIGIN = { lon: 138.7274, lat: 35.3606 };
 
 const viewer = new Cesium.Viewer("cesiumContainer", {
@@ -402,9 +403,9 @@ bool layerSegment(vec3 dir, float sceneT, float bottom, float top, out float tSt
 `;
 
 // 雲の密度（雲の段と地面の影の段で使う）
-// 実際の天気を読む格子。富士山を中心に WEATHER_SPAN (m) 四方を WEATHER_N×WEATHER_N 点で取る
-const WEATHER_N = 13;
-const WEATHER_SPAN = 400000;
+// 実際の天気のテクスチャ。雲の中心の周り WEATHER_SPAN (m) 四方を WEATHER_N×WEATHER_N 画素で持つ
+const WEATHER_N = 96;
+const WEATHER_SPAN = 1200000;
 const WEATHER_BASE_MAX = 6000;  // テクスチャの a チャンネルに入れる雲底の上限 (m)
 
 const DENSITY_GLSL = /* glsl */ `
@@ -470,7 +471,7 @@ vec3 shapeNoise(vec3 q) {
   return s;
 }
 
-// 実際の天気。富士山を中心にした WEATHER_SPAN 四方の格子を、場所に合わせて補間して読む。
+// 実際の天気。雲の中心の周り WEATHER_SPAN 四方のテクスチャを、場所に合わせて補間して読む。
 // 格子の外は、端の値を引き伸ばさずに、離れるほど格子全体の平均へ近づける
 const float WEATHER_N = ${WEATHER_N}.0;
 const float WEATHER_SPAN = ${WEATHER_SPAN}.0;
@@ -910,20 +911,28 @@ void main() {
 `;
 
 // ===== 毎フレーム渡す値 =====
-const originWC = Cesium.Cartesian3.fromDegrees(ORIGIN.lon, ORIGIN.lat, 0);
-const enuToWorld = Cesium.Transforms.eastNorthUpToFixedFrame(originWC);
-const worldToEnu4 = Cesium.Matrix4.inverseTransformation(enuToWorld, new Cesium.Matrix4());
-const worldToEnu3 = Cesium.Matrix4.getMatrix3(worldToEnu4, new Cesium.Matrix3());
+// 雲の中心と、そこを原点にした東・北・上の座標（ENU）。シェーダーは ENU で計算する
+const anchor = { lon: 0, lat: 0 };
+const enuToWorld = new Cesium.Matrix4();
+const worldToEnu4 = new Cesium.Matrix4();
+const worldToEnu3 = new Cesium.Matrix3();
+let R = 0;  // 雲の層の球の半径
 
-// 基準点で楕円体に接し、曲率が近い球を使う（子午線曲率半径と卯酉線曲率半径の幾何平均）
-const R = (() => {
+function setAnchorFrame(lon, lat) {
+  anchor.lon = lon;
+  anchor.lat = lat;
+  Cesium.Transforms.eastNorthUpToFixedFrame(Cesium.Cartesian3.fromDegrees(lon, lat, 0), undefined, enuToWorld);
+  Cesium.Matrix4.inverseTransformation(enuToWorld, worldToEnu4);
+  Cesium.Matrix4.getMatrix3(worldToEnu4, worldToEnu3);
+  // 中心で楕円体に接し、曲率が近い球を使う（子午線曲率半径と卯酉線曲率半径の幾何平均）
   const a = 6378137.0, e2 = 0.00669437999014;
-  const s = Math.sin(Cesium.Math.toRadians(ORIGIN.lat));
+  const s = Math.sin(Cesium.Math.toRadians(lat));
   const w = 1 - e2 * s * s;
   const M = (a * (1 - e2)) / Math.pow(w, 1.5);
   const Nn = a / Math.sqrt(w);
-  return Math.sqrt(M * Nn);
-})();
+  R = Math.sqrt(M * Nn);
+}
+setAnchorFrame(ORIGIN.lon, ORIGIN.lat);
 
 const QUALITY = {
   low: { scale: 0.25, steps: 64, lightSteps: 4 },
@@ -1052,7 +1061,7 @@ function cameraUniforms() {
   return {
     camPos: () => state.cam.pos,
     camAlt: () => state.camAlt,
-    radius: R,
+    radius: () => R,
     camForward: () => state.cam.forward,
     camRight: () => state.cam.right,
     camUp: () => state.cam.up,
@@ -1073,7 +1082,7 @@ function cameraUniforms() {
 function densityUniforms() {
   return {
     noiseTex: noiseCanvas,
-    worldToEnu: worldToEnu3,
+    worldToEnu: () => worldToEnu3,
     lowType: () => state.lowType,
     densityScale: () => state.density,
     windOffset: () => state.winds[0].offset,
@@ -1170,11 +1179,13 @@ function createStage() {
 }
 
 // ===== 実際の天気（気象庁 MSM モデル）=====
-// tools/fetch-msm.mjs で京都大学生存圏研究所の生存圏データベースから切り出した data/msm/<日付>.json を読む。
-// 格子の点ごとに低層・中層・上層の雲量と地上の気温・露点・標高があり、雲量はテクスチャにして雲の段へ渡す。
-// 上空の風は中心（富士山）の1点で、低層・中層・上層に近い 850・500・300 hPa の値がある。
+// tools/fetch-msm.mjs で京都大学生存圏研究所の生存圏データベースから取り込んだ data/msm/<日付>/ を読む。
+// 時刻ごとの画像（00.png〜23.png）は MSM の範囲全体の雲量（低層・中層・上層）と雲底で、
+// そこから雲の中心の周り WEATHER_SPAN 四方を切り出して、雲の段へ渡すテクスチャにする。
+// 上空の風は day.json にあり、雲の中心での 850・500・300 hPa の値を低層・中層・上層の風にする。
 const WEATHER_DIR = "data/msm";
 const WIND_LEVELS = [850, 500, 300];
+const WEATHER_IMAGE_CACHE = 8;  // 読んだ画像をいくつまで覚えておくか（1枚 240KB）
 
 // 雲量（空を覆う割合）を、雲の密度の式の雲量に直す表 [空を覆う割合, 式の雲量]。
 // 式の雲量を変えながら、真上を見て雲がある割合を数えて作った。
@@ -1196,13 +1207,13 @@ function coverToParam(table, f) {
   return table[table.length - 1][1];
 }
 
-// データの格子の点は、南西の角から東へ、行ごとに北へ並ぶ（テクスチャの画素と同じ順）
-const CENTER_POINT = (WEATHER_N * WEATHER_N - 1) / 2;
-
 const weather = {
-  active: false,      // 実際の天気で描いているか
-  cache: new Map(),   // 日付 → 読み込み（Promise）
-  data: null,         // いま選んでいる日付のデータ
+  active: false,         // 実際の天気で描いているか
+  days: new Map(),       // 日付 → day.json の読み込み（Promise）
+  images: new Map(),     // "日付/時" → 画像の読み込み（Promise）
+  day: null,             // 選んでいる日付の day.json
+  frames: null,          // いまの時刻の前後の画像 { a, b, t, hour }。b は t が 0 のとき null
+  texelLonLat: null,     // テクスチャの画素ごとの経度・緯度。雲の中心を移したら作り直す
   // Cesium の非公開の Texture を使う。uniform に関数で渡すと、中身を書き換えても作り直さずに済む
   texture: new Cesium.Texture({
     context: scene.context,
@@ -1219,70 +1230,233 @@ const weather = {
       magnificationFilter: Cesium.TextureMagnificationFilter.LINEAR,
     }),
   }),
-  now: null,          // いまの時刻の値（sampleWeather の結果）
-  mean: new Cesium.Cartesian4(),  // 格子全体の平均（テクスチャと同じ 0〜1 の値）
+  now: null,             // いまの値（buildWeather の結果）
+  mean: new Cesium.Cartesian4(),  // テクスチャ全体の平均（テクスチャと同じ 0〜1 の値）。テクスチャの外で使う
   // 出典。画面に出す
   credit: new Cesium.Credit('<a href="https://database.rish.kyoto-u.ac.jp/arch/jmadata/" target="_blank" rel="noopener">気象庁 MSM（京都大学生存圏研究所 生存圏データベース）</a>', true),
 };
 
-// 取り込んでいない日付は null
-async function fetchWeather(date) {
-  const res = await fetch(`${WEATHER_DIR}/${date}.json`);
-  if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`${res.status} ${res.url}`);
-  const data = await res.json();
-  if (data.grid.n !== WEATHER_N || data.grid.span !== WEATHER_SPAN) {
-    throw new Error(`格子が合いません（${data.grid.n} 点, ${data.grid.span} m）。tools/fetch-msm.mjs で取り込み直してください`);
+// PNG（RGBA 8bit）を画素の値のまま読む。ブラウザの画像の読み込みを使うと、
+// a が小さい画素の r, g, b が a を掛けた値に丸められて崩れるので、自分で展開する
+async function decodePng(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  let o = 8, width = 0, height = 0;
+  const idat = [];
+  while (o < bytes.length) {
+    const len = view.getUint32(o);
+    const type = String.fromCharCode(...bytes.subarray(o + 4, o + 8));
+    if (type === "IHDR") {
+      width = view.getUint32(o + 8);
+      height = view.getUint32(o + 12);
+      if (bytes[o + 16] !== 8 || bytes[o + 17] !== 6 || bytes[o + 20] !== 0) throw new Error("RGBA 8bit の PNG ではありません");
+    } else if (type === "IDAT") {
+      idat.push(bytes.subarray(o + 8, o + 8 + len));
+    } else if (type === "IEND") {
+      break;
+    }
+    o += len + 12;
   }
-  return data;
+  const stream = new Blob(idat).stream().pipeThrough(new DecompressionStream("deflate"));
+  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+  const stride = width * 4;
+  const data = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1, dst = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const a = i >= 4 ? data[dst + i - 4] : 0;
+      const b = y > 0 ? data[dst - stride + i] : 0;
+      const c = y > 0 && i >= 4 ? data[dst - stride + i - 4] : 0;
+      let pred = 0;
+      if (filter === 1) pred = a;
+      else if (filter === 2) pred = b;
+      else if (filter === 3) pred = (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      data[dst + i] = (raw[src + i] + pred) & 0xff;
+    }
+  }
+  return { width, height, data };
 }
 
-// hour（日本時間, 小数あり）の値を、前後の正時から直線で補間して取り出す。データがなければ null
-function sampleWeather(data, hour) {
-  const i0 = Math.min(Math.floor(hour), 23), i1 = Math.min(i0 + 1, 23), t = hour - i0;
-  const at = (arr) => {
-    if (arr[i0] == null) return null;
-    if (t === 0) return arr[i0];
-    return arr[i1] == null ? null : arr[i0] + (arr[i1] - arr[i0]) * t;
-  };
+// 日付の day.json。取り込んでいない日付は null
+function loadDay(date) {
+  let request = weather.days.get(date);
+  if (!request) {
+    request = fetch(`${WEATHER_DIR}/${date}/day.json`).then((res) => {
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`${res.status} ${res.url}`);
+      return res.json();
+    });
+    weather.days.set(date, request);
+    // 失敗したときと、まだ取り込んでいなかったときは、次はもう一度読む
+    request.then((d) => d || weather.days.delete(date), () => weather.days.delete(date));
+  }
+  return request;
+}
 
-  const bytes = new Uint8Array(WEATHER_N * WEATHER_N * 4);
+function loadImage(date, hour) {
+  const key = `${date}/${hour}`;
+  let request = weather.images.get(key);
+  if (!request) {
+    request = fetch(`${WEATHER_DIR}/${date}/${String(hour).padStart(2, "0")}.png`)
+      .then((res) => {
+        if (!res.ok) throw new Error(`${res.status} ${res.url}`);
+        return res.arrayBuffer();
+      })
+      .then(decodePng);
+    weather.images.set(key, request);
+    request.catch(() => weather.images.delete(key));
+    // 古いものから忘れる
+    while (weather.images.size > WEATHER_IMAGE_CACHE) weather.images.delete(weather.images.keys().next().value);
+  }
+  return request;
+}
+
+// テクスチャの画素ごとの経度・緯度。画素 (i, j) は ENU の ((i / (N-1) - 0.5) * SPAN, (j / (N-1) - 0.5) * SPAN)。
+// 行 0 が南（シェーダーの realWeatherAt と同じ）
+function updateTexelLonLat() {
+  const out = new Float64Array(WEATHER_N * WEATHER_N * 2);
+  const enu = new Cesium.Cartesian3(), world = new Cesium.Cartesian3(), carto = new Cesium.Cartographic();
+  for (let j = 0; j < WEATHER_N; j++) {
+    for (let i = 0; i < WEATHER_N; i++) {
+      enu.x = (i / (WEATHER_N - 1) - 0.5) * WEATHER_SPAN;
+      enu.y = (j / (WEATHER_N - 1) - 0.5) * WEATHER_SPAN;
+      enu.z = 0;
+      Cesium.Matrix4.multiplyByPoint(enuToWorld, enu, world);
+      Cesium.Cartographic.fromCartesian(world, undefined, carto);
+      const k = (j * WEATHER_N + i) * 2;
+      out[k] = Cesium.Math.toDegrees(carto.longitude);
+      out[k + 1] = Cesium.Math.toDegrees(carto.latitude);
+    }
+  }
+  weather.texelLonLat = out;
+}
+
+// 画像の値（0〜255 の4つ）を経度・緯度で双線形補間して out に入れる。
+// 画像の外か、データのない画素（a が 0）にかかるときは false
+function sampleImage(img, grid, lon, lat, out) {
+  const x = (lon - grid.lon0) / grid.dlon, y = (lat - grid.lat0) / grid.dlat;
+  const i = Math.floor(x), j = Math.floor(y);
+  if (i < 0 || j < 0 || i >= img.width - 1 || j >= img.height - 1) return false;
+  const tx = x - i, ty = y - j;
+  const corners = [[j, i, (1 - tx) * (1 - ty)], [j, i + 1, tx * (1 - ty)], [j + 1, i, (1 - tx) * ty], [j + 1, i + 1, tx * ty]];
+  out.fill(0);
+  for (const [jj, ii, w] of corners) {
+    const k = (jj * img.width + ii) * 4;
+    if (img.data[k + 3] === 0) return false;
+    for (let c = 0; c < 4; c++) out[c] += w * img.data[k + c];
+  }
+  return true;
+}
+
+// 時刻の前後の画像を補間した値。0〜255 のまま
+function sampleFrames(lon, lat, out, tmp) {
+  const { a, b, t } = weather.frames;
+  const grid = weather.day.grid;
+  if (!sampleImage(a, grid, lon, lat, out)) return false;
+  if (!b) return true;
+  if (!sampleImage(b, grid, lon, lat, tmp)) return false;
+  for (let c = 0; c < 4; c++) out[c] += (tmp[c] - out[c]) * t;
+  return true;
+}
+
+// 雲の中心での上空の風（[低層, 中層, 上層] の [東, 北] m/s）。範囲の外かデータがなければ null
+function windAt(wind, lon, lat, hour) {
+  if (!wind) return null;
+  const x = (lon - wind.lon0) / wind.dlon, y = (lat - wind.lat0) / wind.dlat;
+  const i = Math.floor(x), j = Math.floor(y);
+  if (i < 0 || j < 0 || i >= wind.width - 1 || j >= wind.height - 1) return null;
+  const tx = x - i, ty = y - j;
+  const k0 = Math.min(Math.floor(hour / 3), wind.hours.length - 2);
+  const tt = (hour - wind.hours[k0]) / (wind.hours[k0 + 1] - wind.hours[k0]);
+  const at = (arr) => {
+    if (!arr) return null;
+    const v = [arr[j * wind.width + i], arr[j * wind.width + i + 1], arr[(j + 1) * wind.width + i], arr[(j + 1) * wind.width + i + 1]];
+    if (v.includes(null)) return null;
+    return (v[0] * (1 - tx) + v[1] * tx) * (1 - ty) + (v[2] * (1 - tx) + v[3] * tx) * ty;
+  };
+  const winds = [];
+  for (let l = 0; l < WIND_LEVELS.length; l++) {
+    const comp = ["u", "v"].map((c) => {
+      const a = at(wind[c][l][k0]), b = at(wind[c][l][k0 + 1]);
+      if (a == null) return null;
+      return b == null ? a : a + (b - a) * tt;  // 次の時刻のファイルがまだないときは、直前の値のまま
+    });
+    if (comp.includes(null)) return null;
+    winds.push(comp);
+  }
+  return winds;
+}
+
+// いまの雲の中心と時刻で、テクスチャの中身と、表示やシェーダーに渡す値を作る。この場所のデータがなければ null
+function buildWeather() {
+  const day = weather.day;
+  const winds = windAt(day.wind, anchor.lon, anchor.lat, weather.frames.hour);
+  if (!winds) return null;
+  const n = WEATHER_N * WEATHER_N;
+  const values = new Float32Array(n * 4);
+  const valid = new Uint8Array(n);
+  const v = new Float64Array(4), tmp = new Float64Array(4);
+  const sum = [0, 0, 0, 0];
+  let count = 0;
+  for (let k = 0; k < n; k++) {
+    if (!sampleFrames(weather.texelLonLat[k * 2], weather.texelLonLat[k * 2 + 1], v, tmp)) continue;
+    values.set(v, k * 4);
+    valid[k] = 1;
+    for (let c = 0; c < 4; c++) sum[c] += v[c];
+    count++;
+  }
+  // 雲の中心の値。中心がデータの範囲の外なら、この場所のデータはないことにする
+  if (!count || !sampleFrames(anchor.lon, anchor.lat, v, tmp)) return null;
+  const center = Array.from(v);
+
+  // MSM の範囲の外の画素は、範囲の中の平均で埋める
+  for (let k = 0; k < n; k++) {
+    if (!valid[k]) for (let c = 0; c < 4; c++) values[k * 4 + c] = sum[c] / count;
+  }
+
+  const baseScale = day.baseMax / WEATHER_BASE_MAX;
+  const BASE_MIN_BYTE = Math.round((200 / WEATHER_BASE_MAX) * 255);
+  const bytes = new Uint8Array(n * 4);
   const max = [0, 0, 0];
-  let cover = null;
-  for (let k = 0; k < data.points.length; k++) {
-    const p = data.points[k];
-    const f = [p.low, p.mid, p.high].map(at);
-    const temp = at(p.temp), dew = at(p.dew);
-    if (f.includes(null) || temp == null || dew == null || p.elevation == null) return null;
+  for (let k = 0; k < n; k++) {
     for (let l = 0; l < 3; l++) {
-      const param = coverToParam(COVER_TABLES[l], f[l] / 100);
+      const param = coverToParam(COVER_TABLES[l], values[k * 4 + l] / 255);
       bytes[k * 4 + l] = Math.round(param * 255);
       max[l] = Math.max(max[l], param);
     }
-    // 雲底。地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もり、
-    // 標高に足す。値は点の周りの格子間隔四方の平均なので、標高もならされている。山の上では雲が地形の上にできる
-    const base = Math.min(Math.max(p.elevation + 125 * Math.max(temp - dew, 0), 200), WEATHER_BASE_MAX);
-    bytes[k * 4 + 3] = Math.round((base / WEATHER_BASE_MAX) * 255);
-    if (k === CENTER_POINT) cover = f.map((v) => v / 100);
+    // 雲底は 200m より下にしない
+    bytes[k * 4 + 3] = Math.min(Math.max(Math.round(values[k * 4 + 3] * baseScale), BASE_MIN_BYTE), 255);
   }
-  // テクスチャに入れた値（丸めたあと）から、平均と雲底の範囲を出す
-  const mean = [0, 0, 0, 0];
-  let baseMin = Infinity, baseMax = -Infinity;
-  for (let k = 0; k < WEATHER_N * WEATHER_N; k++) {
-    for (let c = 0; c < 4; c++) mean[c] += bytes[k * 4 + c] / 255 / (WEATHER_N * WEATHER_N);
-    const base = (bytes[k * 4 + 3] / 255) * WEATHER_BASE_MAX;
-    baseMin = Math.min(baseMin, base);
-    baseMax = Math.max(baseMax, base);
-  }
-  const bottom = Math.round(((bytes[CENTER_POINT * 4 + 3] / 255) * WEATHER_BASE_MAX) / 50) * 50;
 
-  const winds = [];
-  for (const l of WIND_LEVELS) {
-    // 東向きと北向きの成分（m/s）
-    const x = at(data.wind[l].u), y = at(data.wind[l].v);
-    if (x == null || y == null) return null;
-    winds.push([x, y]);
+  // 低層を調べる高さの範囲。低層の雲がある画素と、その隣の画素の雲底だけで決める（補間で雲底が混ざるため）
+  const toBase = (b) => (b / 255) * WEATHER_BASE_MAX;
+  let baseMin = Infinity, baseMax = -Infinity;
+  for (let j = 0; j < WEATHER_N; j++) {
+    for (let i = 0; i < WEATHER_N; i++) {
+      let cloudy = false;
+      for (const [dj, di] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const jj = j + dj, ii = i + di;
+        if (jj >= 0 && jj < WEATHER_N && ii >= 0 && ii < WEATHER_N && bytes[(jj * WEATHER_N + ii) * 4] > 0) cloudy = true;
+      }
+      if (!cloudy) continue;
+      const base = toBase(bytes[(j * WEATHER_N + i) * 4 + 3]);
+      baseMin = Math.min(baseMin, base);
+      baseMax = Math.max(baseMax, base);
+    }
   }
+  const bottom = Math.max(Math.round((center[3] * day.baseMax) / 255 / 50) * 50, 200);
+  if (baseMin > baseMax) baseMin = baseMax = bottom;
+
+  const mean = [0, 0, 0, 0];
+  for (let k = 0; k < n; k++) {
+    for (let c = 0; c < 4; c++) mean[c] += bytes[k * 4 + c] / 255 / n;
+  }
+  const cover = center.slice(0, 3).map((x) => x / 255);
   return { bytes, max, mean, cover, bottom, baseMin, baseMax, winds };
 }
 
@@ -1389,7 +1563,7 @@ function setWeatherActive(on) {
     if (on) viewer.creditDisplay.addStaticCredit(weather.credit);
     else viewer.creditDisplay.removeStaticCredit(weather.credit);
   }
-  // データで決まるスライダーは止めて、富士山の上の値を表示する。やめたら手で決めた値に戻す
+  // データで決まるスライダーは止めて、雲の中心の値を表示する。やめたら手で決めた値に戻す
   for (const [id, key] of Object.entries(REAL_SLIDERS)) {
     const input = document.getElementById(id);
     input.disabled = on;
@@ -1417,12 +1591,12 @@ function setWeatherActive(on) {
   else Cesium.Cartesian2.fromElements(1, 0, state.cirrusDir);
 }
 
-// 選んでいる時刻の値をテクスチャとスライダーに反映する
-function applyWeatherHour() {
-  if (!realInput.checked || !weather.data) return;
-  const now = sampleWeather(weather.data, Number(hourInput.value));
+// 読み込んだ画像と雲の中心から、テクスチャとスライダーの表示を作り直す
+function refreshWeather() {
+  if (!weather.frames) return;
+  const now = buildWeather();
   if (!now) {
-    showWeatherStatus("この時刻のデータはまだありません");
+    showWeatherStatus("この場所のデータはありません");
     setWeatherActive(false);
     return;
   }
@@ -1433,32 +1607,57 @@ function applyWeatherHour() {
   setWeatherActive(true);
 }
 
+// 選んでいる時刻の前後の画像を読んで反映する。読み込みを待つあいだに時刻が変わったら、古いほうは捨てる
+let weatherRequest = 0;
+async function applyWeatherHour() {
+  if (!realInput.checked || !weather.day) return;
+  const id = ++weatherRequest;
+  const day = weather.day;
+  const hour = Number(hourInput.value);
+  const h0 = Math.min(Math.floor(hour), 23), h1 = h0 + 1;
+  const t = h1 <= 23 ? hour - h0 : 0;  // 23 時より後は 23 時の値のまま
+  if (!day.hours.includes(h0) || (t > 0 && !day.hours.includes(h1))) {
+    weather.frames = null;
+    showWeatherStatus("この時刻のデータはまだありません");
+    setWeatherActive(false);
+    return;
+  }
+  let a, b;
+  try {
+    [a, b] = await Promise.all([loadImage(day.date, h0), t > 0 ? loadImage(day.date, h1) : null]);
+  } catch (e) {
+    console.error(e);
+    if (id !== weatherRequest) return;
+    showWeatherStatus("天気を読み込めませんでした");
+    setWeatherActive(false);
+    return;
+  }
+  if (id !== weatherRequest || !realInput.checked || weather.day !== day) return;
+  weather.frames = { a, b, t, hour };
+  refreshWeather();
+}
+
 async function loadWeather() {
-  weather.data = null;
+  weather.day = null;
+  weather.frames = null;
+  weatherRequest++;
   if (!realInput.checked) {
     showWeatherStatus("");
     setWeatherActive(false);
     return;
   }
   const date = dateInput.value;
-  let request = weather.cache.get(date);
-  if (!request) {
-    request = fetchWeather(date);
-    weather.cache.set(date, request);
-    // 失敗したときと、まだ取り込んでいなかったときは、次はもう一度読む
-    request.then((d) => d || weather.cache.delete(date), () => weather.cache.delete(date));
-  }
   showWeatherStatus("天気を読み込んでいます…");
   try {
-    const data = await request;
+    const day = await loadDay(date);
     if (!realInput.checked || dateInput.value !== date) return;  // 待っているあいだに変わった
-    if (!data) {
+    if (!day) {
       showWeatherStatus("この日のデータはまだ取り込んでいません");
       setWeatherActive(false);
       return;
     }
-    weather.data = data;
-    applyWeatherHour();
+    weather.day = day;
+    await applyWeatherHour();
   } catch (e) {
     console.error(e);
     if (!realInput.checked || dateInput.value !== date) return;
@@ -1469,6 +1668,43 @@ async function loadWeather() {
 realInput.addEventListener("change", loadWeather);
 dateInput.addEventListener("change", loadWeather);
 hourInput.addEventListener("input", applyWeatherHour);
+updateTexelLonLat();
+
+// ===== 雲の中心を見ている場所へ移す =====
+// カメラが止まったとき、見ている場所が中心から ANCHOR_MOVE 以上離れていたら、そこを新しい中心にする。
+// 移した瞬間に雲の模様は変わるが、晴れている所と曇っている所はデータ（または手で決めた雲量）のまま
+const ANCHOR_MOVE = 100000;
+// 見ている場所は、画面の中心が地面に当たる点。それがカメラの真下から ANCHOR_REACH かカメラの高さの
+// 大きいほうより遠い（水平に近い向きで遠くを見ている）か、空を向いているときは、カメラの真下にする
+const ANCHOR_REACH = 300000;
+
+function viewTarget() {
+  const cam = scene.camera;
+  const below = Cesium.Cartographic.fromCartesian(cam.positionWC);
+  const reach = Math.max(ANCHOR_REACH, below.height);
+  below.height = 0;
+  const center = new Cesium.Cartesian2(scene.canvas.clientWidth / 2, scene.canvas.clientHeight / 2);
+  const hit = cam.pickEllipsoid(center);
+  if (hit && Cesium.Cartesian3.distance(hit, Cesium.Cartographic.toCartesian(below)) < reach) {
+    return Cesium.Cartographic.fromCartesian(hit);
+  }
+  return below;
+}
+
+function moveAnchor(lon, lat) {
+  setAnchorFrame(lon, lat);
+  state.historyFrames = 0;  // 座標が変わるので、前フレームの結果は使えない
+  updateTexelLonLat();
+  updateGroundLight();
+  refreshWeather();
+}
+
+scene.camera.moveEnd.addEventListener(() => {
+  const target = viewTarget();
+  const current = Cesium.Cartesian3.fromDegrees(anchor.lon, anchor.lat, 0);
+  if (Cesium.Cartesian3.distance(Cesium.Cartographic.toCartesian(target), current) < ANCHOR_MOVE) return;
+  moveAnchor(Cesium.Math.toDegrees(target.longitude), Cesium.Math.toDegrees(target.latitude));
+});
 
 const qualitySelect = document.getElementById("quality");
 qualitySelect.addEventListener("change", () => {

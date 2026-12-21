@@ -1,22 +1,28 @@
 // 京都大学生存圏研究所の生存圏データベースにある気象庁 MSM の NetCDF から、
-// 富士山の周りの格子の値を切り出して data/msm/<日付>.json に書き出す。
+// 雲を描くのに使う値を日本時間の1日分ずつ取り出して data/msm/<日付>/ に書き出す。
 //
 //   node tools/fetch-msm.mjs 2026-12-20 [2026-12-19 ...]
 //
-// 日付は日本時間。日本時間の1日（0〜23時）は UTC の前日 15時〜当日 14時なので、UTC の2日分のファイルを読む。
-// ファイルは1日分で 130〜180 MB あるが、HTTP の範囲指定で富士山の周りの行だけを読む（1日分で 13 MB ほど）。
-// 格子の大きさ（N, SPAN）と中心（ORIGIN）は index.html の WEATHER_N, WEATHER_SPAN, ORIGIN と合わせる。
+// 書き出すもの
+//   00.png〜23.png  日本時間の時刻ごとの、MSM の範囲全体（東経 120〜150 度、北緯 22.4〜47.6 度）の画像。
+//                   0.125 度 × 0.1 度間隔（約 10km）の 241×253 画素で、北が上。
+//                   r: 下層雲量, g: 中層雲量, b: 上層雲量（0〜100% を 0〜255）、
+//                   a: 下層の雲底（海面からの高さ。0〜BASE_MAX m を 0〜255。0 はデータなし）
+//   day.json        画像の格子、書き出した時刻、上空の風（約 1 度間隔、3 時間ごと）
+//
+// 日本時間の1日（0〜23時）は UTC の前日 15時〜当日 14時なので、UTC の2日分のファイルを読む。
+// 地表面データは範囲全体を読むので、1日分で 90MB ほどの通信になる。
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const BASE = "https://database.rish.kyoto-u.ac.jp/arch/jmadata/data/gpv/netcdf";
 const OUT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "data", "msm");
-const ORIGIN = { lon: 138.7274, lat: 35.3606 };
-const N = 13;
-const SPAN = 400000;
+const BASE_MAX = 6000;  // index.html の WEATHER_BASE_MAX と合わせる
 const WIND_LEVELS = [850, 500, 300];
-const CONCURRENCY = 4;
+const WIND_STEP = 8;    // 風を取り出す間隔（気圧面データの格子で何個おきか。8 で経度 1 度、緯度 0.8 度）
+const CONCURRENCY = 7;
 
 // ===== NetCDF（クラシック形式）のヘッダー =====
 const TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 4, 6: 8 };
@@ -113,91 +119,81 @@ async function openFile(kind, d) {
   return { url, ...parseHeader(head) };
 }
 
-// 変数 v の、先頭の添字 lead（time や time,p）と緯度の行 j0〜j1 を読み、物理量の配列にする。
-// 値はないものとして扱う範囲（物理的にありえない値）は NaN にする
-async function readRows(file, name, lead, j0, j1) {
+// 変数 name の、先頭の添字 lead（time や time,p）の面全体を読み、物理量の配列にする
+async function readSlice(file, name, lead) {
   const v = file.vars[name];
   const [nlat, nlon] = v.shape.slice(-2);
   let index = 0;
   lead.forEach((x, k) => { index = index * v.shape[k] + x; });
   const size = TYPE_SIZE[v.type];
-  const start = v.begin + ((index * nlat + j0) * nlon) * size;
-  const buf = await fetchRange(file.url, start, start + (j1 - j0 + 1) * nlon * size - 1);
+  const start = v.begin + index * nlat * nlon * size;
+  const buf = await fetchRange(file.url, start, start + nlat * nlon * size - 1);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const out = new Float64Array((j1 - j0 + 1) * nlon);
+  const out = new Float32Array(nlat * nlon);
   for (let i = 0; i < out.length; i++) out[i] = readValue(view, v.type, i * size) * v.scale + v.offset;
   return out;
 }
 
-// ===== 格子の点（index.html の weatherPoints と同じ並び。南西の角から東へ、行ごとに北へ）=====
-const WGS84_A = 6378137;
-const WGS84_E2 = 6.69437999014e-3;
-
-function enuToLonLat(x, y) {
-  const lon0 = (ORIGIN.lon * Math.PI) / 180, lat0 = (ORIGIN.lat * Math.PI) / 180;
-  const sl = Math.sin(lon0), cl = Math.cos(lon0), sp = Math.sin(lat0), cp = Math.cos(lat0);
-  const n0 = WGS84_A / Math.sqrt(1 - WGS84_E2 * sp * sp);
-  const X = n0 * cp * cl - x * sl - y * sp * cl;
-  const Y = n0 * cp * sl + x * cl - y * sp * sl;
-  const Z = n0 * (1 - WGS84_E2) * sp + y * cp;
-  const p = Math.hypot(X, Y);
-  let lat = Math.atan2(Z, p * (1 - WGS84_E2));
-  for (let i = 0; i < 5; i++) {
-    const s = Math.sin(lat);
-    const nn = WGS84_A / Math.sqrt(1 - WGS84_E2 * s * s);
-    const h = p / Math.cos(lat) - nn;
-    lat = Math.atan2(Z, p * (1 - (WGS84_E2 * nn) / (nn + h)));
-  }
-  return { lon: (Math.atan2(Y, X) * 180) / Math.PI, lat: (lat * 180) / Math.PI };
+// ===== PNG（RGBA 8bit）=====
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
 }
-
-const STEP = SPAN / (N - 1);
-const points = [];
-for (let j = 0; j < N; j++) {
-  for (let i = 0; i < N; i++) {
-    const c = enuToLonLat((i - (N - 1) / 2) * STEP, (j - (N - 1) / 2) * STEP);
-    // 点の周りの STEP 四方（緯度経度の幅）
-    const phi = (c.lat * Math.PI) / 180;
-    const mLat = 111132.92 - 559.82 * Math.cos(2 * phi);
-    const mLon = 111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi);
-    points.push({ ...c, dLat: STEP / 2 / mLat, dLon: STEP / 2 / mLon });
-  }
+function chunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const out = Buffer.alloc(body.length + 8);
+  out.writeUInt32BE(data.length, 0);
+  body.copy(out, 4);
+  out.writeUInt32BE(crc32(body), body.length + 4);
+  return out;
 }
-
-// 緯度経度の配列 lat, lon の上で、各点の周りに入る格子の添字を集める。
-// 返す行の範囲 j0〜j1 と、点ごとの [行 - j0, 列] の一覧
-function cellsFor(lat, lon) {
-  const lists = points.map((pt) => {
-    const cells = [];
-    lat.forEach((la, j) => {
-      if (Math.abs(la - pt.lat) > pt.dLat) return;
-      lon.forEach((lo, i) => { if (Math.abs(lo - pt.lon) <= pt.dLon) cells.push([j, i]); });
-    });
-    if (!cells.length) throw new Error("格子の点が MSM の範囲の外にあります");
-    return cells;
-  });
-  const rows = lists.flat().map(([j]) => j);
-  const j0 = Math.min(...rows), j1 = Math.max(...rows);
-  return { j0, j1, lists: lists.map((cells) => cells.map(([j, i]) => [j - j0, i])) };
-}
-
-// 富士山の位置での双線形補間に使う4点と重み
-function bilinearFor(lat, lon) {
-  const find = (arr, x) => {
-    for (let k = 0; k < arr.length - 1; k++) {
-      const a = arr[k], b = arr[k + 1];
-      if ((x - a) * (x - b) <= 0) return [k, (x - a) / (b - a)];
-    }
-    throw new Error("富士山が MSM の範囲の外にあります");
+// 行ごとに、差の絶対値の和が最も小さくなるフィルターを選ぶ
+function encodePng(rgba, width, height) {
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  const paeth = (a, b, c) => {
+    const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
   };
-  const [j, tj] = find(lat, ORIGIN.lat);
-  const [i, ti] = find(lon, ORIGIN.lon);
-  return { j0: j, j1: j + 1, weights: [[0, i, (1 - tj) * (1 - ti)], [0, i + 1, (1 - tj) * ti], [1, i, tj * (1 - ti)], [1, i + 1, tj * ti]] };
+  const line = Buffer.alloc(stride);
+  const best = Buffer.alloc(stride);
+  for (let y = 0; y < height; y++) {
+    const cur = rgba.subarray(y * stride, (y + 1) * stride);
+    const up = y > 0 ? rgba.subarray((y - 1) * stride, y * stride) : null;
+    let bestSum = Infinity, bestType = 0;
+    for (let type = 0; type < 5; type++) {
+      let sum = 0;
+      for (let i = 0; i < stride; i++) {
+        const a = i >= 4 ? cur[i - 4] : 0, b = up ? up[i] : 0, c = up && i >= 4 ? up[i - 4] : 0;
+        const pred = type === 0 ? 0 : type === 1 ? a : type === 2 ? b : type === 3 ? (a + b) >> 1 : paeth(a, b, c);
+        const v = (cur[i] - pred) & 0xff;
+        line[i] = v;
+        sum += v < 128 ? v : 256 - v;
+      }
+      if (sum < bestSum) { bestSum = sum; bestType = type; line.copy(best); }
+    }
+    raw[y * (stride + 1)] = bestType;
+    best.copy(raw, y * (stride + 1) + 1);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
 }
 
-// ===== 1日分 =====
-const round1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
-
+// ===== 1時間分の画像 =====
 // 相対湿度 (%) と気温 (℃) から露点 (℃)。Magnus の式
 function dewPoint(t, rh) {
   const g = Math.log(Math.max(rh, 1) / 100) + (17.62 * t) / (243.12 + t);
@@ -208,117 +204,150 @@ function dewPoint(t, rh) {
 function elevationFrom(psea, sp, tK) {
   let z = 0;
   for (let k = 0; k < 3; k++) z = 29.27 * (tK + 0.00325 * z) * Math.log(psea / sp);
-  return z;
+  return Math.max(z, 0);
 }
+
+// 地表面データ（約 5km 間隔）の1時刻分から、2つおきの格子点（気圧面データと同じ約 10km 間隔）の画像を作る。
+// 値は周りの 3×3 点を 1-2-1 の重みで平均する
+function makeImage(f, nlonS, nlatS) {
+  const width = (nlonS + 1) / 2, height = (nlatS + 1) / 2;
+  const n = nlonS * nlatS;
+  // 5km の格子点ごとの雲底。値がおかしい点は NaN
+  const base = new Float32Array(n);
+  for (let k = 0; k < n; k++) {
+    const tK = f.temp[k], rh = f.rh[k], psea = f.psea[k], sp = f.sp[k];
+    const ok = [f.ncld_low[k], f.ncld_mid[k], f.ncld_upper[k]].every((c) => c >= -1 && c <= 101)
+      && tK > 180 && tK < 340 && rh >= 0 && rh <= 105 && sp > 40000 && psea > 85000;
+    if (!ok) { base[k] = NaN; continue; }
+    // 地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もり（1℃ につき 125m）、標高に足す
+    const t = tK - 273.15;
+    base[k] = elevationFrom(psea, sp, tK) + 125 * Math.max(t - dewPoint(t, rh), 0);
+  }
+  const rgba = Buffer.alloc(width * height * 4);
+  const pct = (v) => Math.round((Math.min(Math.max(v, 0), 100) / 100) * 255);
+  for (let j = 0; j < height; j++) {
+    for (let i = 0; i < width; i++) {
+      const acc = [0, 0, 0, 0];
+      let wsum = 0;
+      for (let dj = -1; dj <= 1; dj++) {
+        for (let di = -1; di <= 1; di++) {
+          const jj = 2 * j + dj, ii = 2 * i + di;
+          if (jj < 0 || jj >= nlatS || ii < 0 || ii >= nlonS) continue;
+          const k = jj * nlonS + ii;
+          if (Number.isNaN(base[k])) continue;
+          const w = (2 - Math.abs(di)) * (2 - Math.abs(dj));
+          acc[0] += w * f.ncld_low[k];
+          acc[1] += w * f.ncld_mid[k];
+          acc[2] += w * f.ncld_upper[k];
+          acc[3] += w * base[k];
+          wsum += w;
+        }
+      }
+      if (wsum === 0) continue;  // a が 0 のままなら、データなし
+      const o = (j * width + i) * 4;
+      rgba[o] = pct(acc[0] / wsum);
+      rgba[o + 1] = pct(acc[1] / wsum);
+      rgba[o + 2] = pct(acc[2] / wsum);
+      rgba[o + 3] = Math.max(1, Math.round((Math.min(acc[3] / wsum, BASE_MAX) / BASE_MAX) * 255));
+    }
+  }
+  return { rgba, width, height };
+}
+
+// ===== 1日分 =====
+const round1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
+const S_VARS = ["ncld_low", "ncld_mid", "ncld_upper", "temp", "rh", "psea", "sp"];
+
+// 緯度経度の座標の配列から、始点と間隔（step 個おき）。float32 の端数を丸める
+const axis = (arr, step) => ({ start: Math.round(arr[0] * 1e4) / 1e4, step: Math.round((arr[1] - arr[0]) * step * 1e4) / 1e4 });
 
 async function fetchDay(date) {
   const day = new Date(`${date}T00:00:00Z`);
-  if (Number.isNaN(day.getTime())) throw new Error(`日付が読めません: ${date}`);
+  if (Number.isNaN(day.getTime())) throw new Error("日付が読めません");
   const prev = new Date(day.getTime() - 86400e3);
 
-  // ---- 地表面（1時間ごと）----
   const sFiles = await Promise.all([openFile("MSM-S", prev), openFile("MSM-S", day)]);
   const sRef = sFiles.find(Boolean);
   if (!sRef) throw new Error("MSM-S のファイルがありません");
-  const sCells = cellsFor(sRef.coord("lat"), sRef.coord("lon"));
-  // 日本時間 h 時 → [ファイル, 時刻の添字]。前日のファイルの 15〜23 時と当日のファイルの 0〜14 時
-  const sHours = Array.from({ length: 24 }, (_, h) => (h < 9 ? [sFiles[0], h + 15] : [sFiles[1], h - 9]));
-  const S_VARS = ["ncld_low", "ncld_mid", "ncld_upper", "temp", "rh", "psea", "sp"];
-  const tasks = [];
-  sHours.forEach(([file, t], h) => {
-    if (!file) return;
-    for (const v of S_VARS) tasks.push(async () => ({ h, v, rows: await readRows(file, v, [t], sCells.j0, sCells.j1) }));
-  });
-  const nlonS = sRef.vars.temp.shape[2];
-  const sData = Array.from({ length: 24 }, () => ({}));
-  for (const r of await runLimited(tasks)) sData[r.h][r.v] = r.rows;
+  const dir = path.join(OUT_DIR, date);
+  await fs.mkdir(dir, { recursive: true });
 
-  const out = points.map(() => ({ low: [], mid: [], high: [], temp: [], dew: [], elevation: null }));
-  const elevSum = points.map(() => [0, 0]);
+  // ---- 地表面（1時間ごと）----
+  const latS = sRef.coord("lat"), lonS = sRef.coord("lon");
+  const nlatS = latS.length, nlonS = lonS.length;
+  const lonAxis = axis(lonS, 2), latAxis = axis(latS, 2);
+  const grid = { lon0: lonAxis.start, dlon: lonAxis.step, lat0: latAxis.start, dlat: latAxis.step, width: (nlonS + 1) / 2, height: (nlatS + 1) / 2 };
+  const hours = [];
   for (let h = 0; h < 24; h++) {
-    const d = sData[h];
-    points.forEach((_, k) => {
-      const o = out[k];
-      if (!d.temp) {
-        for (const key of ["low", "mid", "high", "temp", "dew"]) o[key].push(null);
-        return;
-      }
-      const acc = { low: 0, mid: 0, high: 0, temp: 0, dew: 0, n: 0 };
-      for (const [j, i] of sCells.lists[k]) {
-        const idx = j * nlonS + i;
-        const low = d.ncld_low[idx], mid = d.ncld_mid[idx], high = d.ncld_upper[idx];
-        const tK = d.temp[idx], rh = d.rh[idx], psea = d.psea[idx], sp = d.sp[idx];
-        const valid = [low, mid, high].every((c) => c >= -1 && c <= 101) && tK > 180 && tK < 340 && rh >= 0 && rh <= 105 && sp > 50000 && psea > 85000;
-        if (!valid) continue;
-        acc.low += low; acc.mid += mid; acc.high += high;
-        acc.temp += tK - 273.15;
-        acc.dew += dewPoint(tK - 273.15, rh);
-        acc.n++;
-        elevSum[k][0] += Math.max(elevationFrom(psea, sp, tK), 0);
-        elevSum[k][1]++;
-      }
-      // 半分より多くの格子点が欠けていたら、その時刻の値はないことにする
-      const ok = acc.n * 2 > sCells.lists[k].length;
-      const clampPct = (v) => Math.min(Math.max(v, 0), 100);
-      o.low.push(ok ? round1(clampPct(acc.low / acc.n)) : null);
-      o.mid.push(ok ? round1(clampPct(acc.mid / acc.n)) : null);
-      o.high.push(ok ? round1(clampPct(acc.high / acc.n)) : null);
-      o.temp.push(ok ? round1(acc.temp / acc.n) : null);
-      o.dew.push(ok ? round1(acc.dew / acc.n) : null);
-    });
+    // 日本時間 h 時 → 前日のファイルの 15〜23 時、当日のファイルの 0〜14 時
+    const [file, t] = h < 9 ? [sFiles[0], h + 15] : [sFiles[1], h - 9];
+    const png = path.join(dir, `${String(h).padStart(2, "0")}.png`);
+    if (!file) {
+      await fs.rm(png, { force: true });
+      continue;
+    }
+    const slices = await runLimited(S_VARS.map((v) => () => readSlice(file, v, [t])));
+    const f = Object.fromEntries(S_VARS.map((v, k) => [v, slices[k]]));
+    const img = makeImage(f, nlonS, nlatS);
+    await fs.writeFile(png, encodePng(img.rgba, img.width, img.height));
+    hours.push(h);
+    process.stdout.write(`\r${date}: ${h + 1}/24 時間`);
   }
-  out.forEach((o, k) => { o.elevation = elevSum[k][1] ? Math.round(elevSum[k][0] / elevSum[k][1]) : null; });
+  process.stdout.write("\r");
 
-  // ---- 気圧面（3時間ごと）の風。富士山の位置で補間する ----
+  // ---- 気圧面（3時間ごと）の風。WIND_STEP おきの格子点で取り出す ----
   const pFiles = await Promise.all([openFile("MSM-P", prev), openFile("MSM-P", day)]);
   const pRef = pFiles.find(Boolean);
-  const wind = {};
+  let wind = null;
   if (pRef) {
-    const bl = bilinearFor(pRef.coord("lat"), pRef.coord("lon"));
-    const levels = pRef.coord("p");
-    const nlonP = pRef.vars.u.shape[3];
+    const latP = pRef.coord("lat"), lonP = pRef.coord("lon"), levels = pRef.coord("p");
+    const nlonP = lonP.length;
+    const rows = [], cols = [];
+    for (let j = 0; j < latP.length; j += WIND_STEP) rows.push(j);
+    for (let i = 0; i < nlonP; i += WIND_STEP) cols.push(i);
     // 日本時間 0, 3, …, 24 時（UTC 前日 15 時〜当日 15 時）→ [ファイル, 時刻の添字]
-    const pTimes = Array.from({ length: 9 }, (_, k) => (k < 3 ? [pFiles[0], k + 5] : [pFiles[1], k - 3]));
-    const pTasks = [];
+    const times = Array.from({ length: 9 }, (_, k) => (k < 3 ? [pFiles[0], k + 5] : [pFiles[1], k - 3]));
+    const tasks = [];
     for (const level of WIND_LEVELS) {
       const kp = levels.indexOf(level);
       if (kp < 0) throw new Error(`${level} hPa がありません`);
-      pTimes.forEach(([file, t], k) => {
-        if (!file) return;
+      times.forEach(([file, t], k) => {
         for (const v of ["u", "v"]) {
-          pTasks.push(async () => {
-            const rows = await readRows(file, v, [t, kp], bl.j0, bl.j1);
-            const value = bl.weights.reduce((s, [j, i, w]) => s + w * rows[j * nlonP + i], 0);
-            return { level, k, v, value: Math.abs(value) < 150 ? value : NaN };
+          tasks.push(async () => {
+            if (!file) return { level, k, v, values: null };
+            const s = await readSlice(file, v, [t, kp]);
+            const values = rows.flatMap((j) => cols.map((i) => {
+              const x = s[j * nlonP + i];
+              return Math.abs(x) < 150 ? round1(x) : null;
+            }));
+            return { level, k, v, values };
           });
         }
       });
     }
-    const samples = {};
-    for (const r of await runLimited(pTasks)) ((samples[r.level] ??= { u: [], v: [] })[r.v][r.k] = r.value);
-    for (const level of WIND_LEVELS) {
-      wind[level] = { u: [], v: [] };
-      for (const c of ["u", "v"]) {
-        const s = samples[level]?.[c] ?? [];
-        for (let h = 0; h < 24; h++) {
-          const k = Math.floor(h / 3), t = (h % 3) / 3;
-          // 次の時刻のファイルがまだないときは、直前の値をそのまま使う
-          const a = s[k] ?? NaN, b = Number.isFinite(s[k + 1]) ? s[k + 1] : a;
-          wind[level][c].push(round1(a + (b - a) * t));
-        }
-      }
-    }
-  } else {
-    for (const level of WIND_LEVELS) wind[level] = { u: Array(24).fill(null), v: Array(24).fill(null) };
+    const lonW = axis(lonP, WIND_STEP), latW = axis(latP, WIND_STEP);
+    wind = {
+      lon0: lonW.start, dlon: lonW.step, lat0: latW.start, dlat: latW.step,
+      width: cols.length, height: rows.length,
+      hours: times.map((_, k) => k * 3),  // 日本時間。24 は翌日の 0 時
+      levels: WIND_LEVELS,
+      // [高さ][時刻] に、北の行から順に東西に並べた値（m/s）。その時刻のファイルがなければ null
+      u: WIND_LEVELS.map(() => []),
+      v: WIND_LEVELS.map(() => []),
+    };
+    for (const r of await runLimited(tasks)) wind[r.v][WIND_LEVELS.indexOf(r.level)][r.k] = r.values;
   }
 
-  return {
+  const meta = {
     date,
     source: "気象庁 MSM（京都大学生存圏研究所 生存圏データベースの NetCDF）",
-    grid: { n: N, span: SPAN },
-    points: out,
+    grid,       // 画像の左上の画素の経度・緯度と、画素の間隔（緯度は北から南へ進むので負）
+    baseMax: BASE_MAX,
+    hours,      // 画像がある時刻（日本時間）
     wind,
   };
+  await fs.writeFile(path.join(dir, "day.json"), JSON.stringify(meta));
+  return { dir, hours };
 }
 
 // ===== 実行 =====
@@ -327,18 +356,13 @@ if (!dates.length || dates.some((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d))) {
   console.error("使い方: node tools/fetch-msm.mjs YYYY-MM-DD [YYYY-MM-DD ...]（日本時間の日付）");
   process.exit(1);
 }
-await fs.mkdir(OUT_DIR, { recursive: true });
 for (const date of dates) {
-  let data;
   try {
-    data = await fetchDay(date);
+    const { dir, hours } = await fetchDay(date);
+    const missing = 24 - hours.length;
+    console.log(`${date}: ${path.relative(process.cwd(), dir)} に書き出しました${missing ? `（${missing} 時間分はデータがありません）` : ""}`);
   } catch (e) {
     console.error(`${date}: ${e.message}`);
     process.exitCode = 1;
-    continue;
   }
-  const missing = data.points[0].temp.filter((v) => v == null).length;
-  const file = path.join(OUT_DIR, `${date}.json`);
-  await fs.writeFile(file, JSON.stringify(data));
-  console.log(`${date}: ${path.relative(process.cwd(), file)} に書き出しました${missing ? `（${missing} 時間分はデータがありません）` : ""}`);
 }
