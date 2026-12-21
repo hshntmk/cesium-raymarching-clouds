@@ -33,7 +33,7 @@
 <body>
 <div id="cesiumContainer"></div>
 <div id="panel">
-  <label class="check" title="気象庁の MSM モデルの予報値（Open-Meteo 経由）で雲を描く。富士山の周り 160 km 四方の雲量を場所ごとに使い、雲底と上空の風もデータから決める。読めるのは3か月前から2日先まで">実際の天気
+  <label class="check" title="気象庁の MSM モデルの予報値（Open-Meteo 経由）で雲を描く。富士山の周り 400 km 四方の雲量と雲底を場所ごとに使い、上空の風もデータから決める。読めるのは3か月前から2日先まで">実際の天気
     <input id="real" type="checkbox" /></label>
   <div id="weatherStatus" hidden></div>
   <label title="日本時間の日付。太陽の位置と、実際の天気の日付になる">日付
@@ -45,7 +45,7 @@
     <input id="coverage" type="range" min="0" max="1" step="0.01" value="0.55" /></label>
   <label title="低層の雲の形。左ほど低く平たく広がる層雲、右ほど盛り上がる積雲。場所によって少しずつ変わる">低層の形 <output id="lowTypeOut"></output>
     <input id="lowType" type="range" min="0" max="1" step="0.01" value="0.8" /></label>
-  <label title="低層の雲の下端の高さ（楕円体高）。実際の天気のときは、地上の気温と露点から見積もる">雲底 <output id="bottomOut"></output>
+  <label title="低層の雲の下端の高さ（楕円体高）。実際の天気のときは、地上の気温と露点から場所ごとに見積もり、富士山の上の値を表示する">雲底 <output id="bottomOut"></output>
     <input id="bottom" type="range" min="200" max="6000" step="50" value="1500" /></label>
   <label title="低層の雲の層の厚さ">厚さ <output id="thicknessOut"></output>
     <input id="thickness" type="range" min="300" max="6000" step="50" value="1800" /></label>
@@ -403,8 +403,9 @@ bool layerSegment(vec3 dir, float sceneT, float bottom, float top, out float tSt
 
 // 雲の密度（雲の段と地面の影の段で使う）
 // 実際の天気を読む格子。富士山を中心に WEATHER_SPAN (m) 四方を WEATHER_N×WEATHER_N 点で取る
-const WEATHER_N = 9;
-const WEATHER_SPAN = 160000;
+const WEATHER_N = 13;
+const WEATHER_SPAN = 400000;
+const WEATHER_BASE_MAX = 6000;  // テクスチャの a チャンネルに入れる雲底の上限 (m)
 
 const DENSITY_GLSL = /* glsl */ `
 uniform sampler2D noiseTex;
@@ -415,8 +416,10 @@ uniform vec3 windOffset;     // 層ごとに風で流れた量
 uniform vec3 midWindOffset;
 uniform vec3 highWindOffset;
 uniform vec2 cirrusDir;      // 巻雲の筋の向き（上層の風下の向き）
-uniform sampler2D weatherTex;  // 実際の天気の雲量（r: 低層, g: 中層, b: 上層）。格子の点ごとの値
-uniform float realWeather;     // 1 のとき weatherTex の雲量を使う
+uniform sampler2D weatherTex;  // 実際の天気。格子の点ごとの雲量（r: 低層, g: 中層, b: 上層）と低層の雲底（a）
+uniform vec4 weatherMean;      // 格子全体の平均。格子の外で使う
+uniform float realWeather;     // 1 のとき weatherTex の値を使う
+uniform float lowThickness;    // 低層の雲の厚さ
 const float NOISE_N = 64.0;
 const float CIRRUS_DEPTH = 0.3;  // 巻雲の濃さ（真上を見たときの光学的厚さの最大値）
 const float PI = 3.14159265;
@@ -467,13 +470,17 @@ vec3 shapeNoise(vec3 q) {
   return s;
 }
 
-// 実際の天気の雲量。富士山を中心にした WEATHER_SPAN 四方の格子を、場所に合わせて補間して読む。
-// 格子の外は端の値のまま
+// 実際の天気。富士山を中心にした WEATHER_SPAN 四方の格子を、場所に合わせて補間して読む。
+// 格子の外は、端の値を引き伸ばさずに、離れるほど格子全体の平均へ近づける
 const float WEATHER_N = ${WEATHER_N}.0;
 const float WEATHER_SPAN = ${WEATHER_SPAN}.0;
-vec3 realCover(vec3 p) {
+const float WEATHER_FADE = 60000.0;
+const float WEATHER_BASE_MAX = ${WEATHER_BASE_MAX}.0;
+vec4 realWeatherAt(vec3 p) {
   vec2 uv = clamp(p.xy / WEATHER_SPAN + 0.5, 0.0, 1.0) * (WEATHER_N - 1.0) / WEATHER_N + 0.5 / WEATHER_N;
-  return texture(weatherTex, uv).rgb;
+  vec4 v = texture(weatherTex, uv);
+  float outside = length(max(abs(p.xy) - WEATHER_SPAN * 0.5, 0.0));
+  return mix(v, weatherMean, smoothstep(0.0, WEATHER_FADE, outside));
 }
 
 // 基準球からの高度。|q|-R を桁落ちしない形で計算する
@@ -482,20 +489,20 @@ float altitudeOf(vec3 p) {
   return (dot(p, p) + 2.0 * radius * p.z) / (length(q) + radius);
 }
 
-float heightFraction(float alt) {
-  return clamp((alt - cloudBottom) / (cloudTop - cloudBottom), 0.0, 1.0);
-}
-
 // 低層の雲（層雲〜積雲）。detail=false のときは細部の侵食を省いて軽くする（光のサンプル用）
 float lowDensity(vec3 p, float alt, bool detail) {
   if (coverage <= 0.0 || alt < cloudBottom || alt > cloudTop) return 0.0;
-  float h = heightFraction(alt);
+  // 実際の天気のときは、場所ごとの雲底から高さを測る。cloudBottom〜cloudTop はその全体を含む範囲
+  vec4 real = realWeather > 0.5 ? realWeatherAt(p) : vec4(0.0);
+  float bottom = realWeather > 0.5 ? real.a * WEATHER_BASE_MAX : cloudBottom;
+  float h = (alt - bottom) / lowThickness;
+  if (h < 0.0 || h > 1.0) return 0.0;
   vec3 pw = p + windOffset;
 
   // 広い範囲での雲の出やすさ（天気図に相当）と、雲の形の場所ごとの違い
   vec3 weather = noise3(vec3(pw.xy / 70000.0, 0.37));
   float cov = realWeather > 0.5
-    ? clamp(realCover(p).r * mix(0.85, 1.15, weather.r), 0.0, 1.0)
+    ? clamp(real.r * mix(0.85, 1.15, weather.r), 0.0, 1.0)
     : clamp(coverage * mix(0.55, 1.45, weather.r), 0.0, 1.0);
   float type = clamp(lowType + (weather.g - 0.5) * 0.6, 0.0, 1.0);
 
@@ -527,7 +534,7 @@ float midDensity(vec3 p, float alt, bool detail) {
 
   float weather = noise3(vec3(pw.xy / 50000.0, 0.83)).r;
   float cov = realWeather > 0.5
-    ? clamp(realCover(p).g * mix(0.85, 1.15, weather), 0.0, 1.0)
+    ? clamp(realWeatherAt(p).g * mix(0.85, 1.15, weather), 0.0, 1.0)
     : clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
   float profile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.35, 1.0, h));
 
@@ -564,7 +571,7 @@ float cirrusDensity(vec3 p) {
   float f = (f1.g * 0.7 + f1.b * 0.3 + f2.g * 0.7 + f2.b * 0.3) * 0.5;
   f = (f - 0.476) * 1.41 + 0.476;  // 平均で狭まった濃淡の幅を戻す
   float fibers = remap(f, 0.3, 1.0, 0.0, 1.0);
-  float cov = realWeather > 0.5 ? realCover(p).b : highCoverage;
+  float cov = realWeather > 0.5 ? realWeatherAt(p).b : highCoverage;
   float base = remap(shape, 1.0 - cov, 1.0, 0.0, 1.0);
   return clamp(base * fibers * 1.6, 0.0, 1.0);
 }
@@ -1034,8 +1041,10 @@ let blueNoiseCanvas;
 const MID_BOTTOM = 4500;
 const MID_THICKNESS = 1200;
 const HIGH_ALT = 9000;
-const cloudBottom = () => (weather.active ? weather.now.bottom : state.bottom);
-const midBottom = () => Math.max(MID_BOTTOM, cloudBottom() + state.thickness + 400);
+// 低層の範囲。実際の天気のときは雲底が場所ごとに違うので、そのすべてを含む範囲にする
+const cloudBottom = () => (weather.active ? weather.now.baseMin : state.bottom);
+const cloudTop = () => (weather.active ? weather.now.baseMax : state.bottom) + state.thickness;
+const midBottom = () => Math.max(MID_BOTTOM, cloudTop() + 400);
 const midTop = () => midBottom() + MID_THICKNESS;
 const highAlt = () => Math.max(HIGH_ALT, midTop() + 1500);
 
@@ -1049,7 +1058,7 @@ function cameraUniforms() {
     camUp: () => state.cam.up,
     tanHalfFov: () => state.cam.tanHalfFov,
     cloudBottom,
-    cloudTop: () => cloudBottom() + state.thickness,
+    cloudTop,
     midBottom,
     midTop,
     highAlt,
@@ -1072,7 +1081,9 @@ function densityUniforms() {
     highWindOffset: () => state.winds[2].offset,
     cirrusDir: () => state.cirrusDir,
     weatherTex: () => weather.texture,
+    weatherMean: () => weather.mean,
     realWeather: () => (weather.active ? 1.0 : 0.0),
+    lowThickness: () => state.thickness,
   };
 }
 
@@ -1222,6 +1233,7 @@ const weather = {
     }),
   }),
   now: null,          // いまの時刻の値（sampleWeather の結果）
+  mean: new Cesium.Cartesian4(),  // 格子全体の平均（テクスチャと同じ 0〜1 の値）
   // 出典（CC BY 4.0）。画面に出す
   credit: new Cesium.Credit('<a href="https://open-meteo.com/" target="_blank" rel="noopener">Weather data by Open-Meteo.com</a>', true),
 };
@@ -1252,7 +1264,7 @@ function sampleWeather(data, hour) {
 
   const bytes = new Uint8Array(WEATHER_N * WEATHER_N * 4);
   const max = [0, 0, 0];
-  const bases = [];
+  const elev = smoothedElevations(data);
   let cover = null;
   for (let k = 0; k < data.grid.length; k++) {
     const h = data.grid[k].hourly;
@@ -1264,14 +1276,22 @@ function sampleWeather(data, hour) {
       bytes[k * 4 + l] = Math.round(param * 255);
       max[l] = Math.max(max[l], param);
     }
-    bytes[k * 4 + 3] = 255;
+    // 雲底。地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もり、
+    // ならした標高に足す。山の上では雲が地形の上にできる
+    const base = Math.min(Math.max(elev[k] + 125 * Math.max(temp - dew, 0), 200), WEATHER_BASE_MAX);
+    bytes[k * 4 + 3] = Math.round((base / WEATHER_BASE_MAX) * 255);
     if (k === CENTER_POINT) cover = f.map((v) => v / 100);
-    // 地上の空気が持ち上がって飽和する高さ（持ち上げ凝結高度）を、気温と露点の差から見積もる
-    bases.push(data.grid[k].elevation + 125 * Math.max(temp - dew, 0));
   }
-  // 雲底は格子全体の中央値。山の上の点だけに引っぱられないようにする
-  bases.sort((a, b) => a - b);
-  const bottom = Math.min(Math.max(Math.round(bases[bases.length >> 1] / 50) * 50, 200), 5000);
+  // テクスチャに入れた値（丸めたあと）から、平均と雲底の範囲を出す
+  const mean = [0, 0, 0, 0];
+  let baseMin = Infinity, baseMax = -Infinity;
+  for (let k = 0; k < WEATHER_N * WEATHER_N; k++) {
+    for (let c = 0; c < 4; c++) mean[c] += bytes[k * 4 + c] / 255 / (WEATHER_N * WEATHER_N);
+    const base = (bytes[k * 4 + 3] / 255) * WEATHER_BASE_MAX;
+    baseMin = Math.min(baseMin, base);
+    baseMax = Math.max(baseMax, base);
+  }
+  const bottom = Math.round(((bytes[CENTER_POINT * 4 + 3] / 255) * WEATHER_BASE_MAX) / 50) * 50;
 
   const winds = [];
   for (const l of WIND_LEVELS) {
@@ -1286,7 +1306,29 @@ function sampleWeather(data, hour) {
     if (!a || !b) return null;
     winds.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
   }
-  return { bytes, max, cover, bottom, winds };
+  return { bytes, max, mean, cover, bottom, baseMin, baseMax, winds };
+}
+
+// 格子の点の標高を、周りの点と重み付きで平均してならす。
+// 点の標高はその地点だけの値で、中心の点は富士山頂に当たるので、そのままでは周りの雲底まで持ち上がる
+function smoothedElevations(data) {
+  const out = new Float64Array(WEATHER_N * WEATHER_N);
+  for (let j = 0; j < WEATHER_N; j++) {
+    for (let i = 0; i < WEATHER_N; i++) {
+      let sum = 0, wsum = 0;
+      for (let dj = -1; dj <= 1; dj++) {
+        for (let di = -1; di <= 1; di++) {
+          const jj = j + dj, ii = i + di;
+          if (jj < 0 || jj >= WEATHER_N || ii < 0 || ii >= WEATHER_N) continue;
+          const w = (2 - Math.abs(di)) * (2 - Math.abs(dj));
+          sum += w * data.grid[jj * WEATHER_N + ii].elevation;
+          wsum += w;
+        }
+      }
+      out[j * WEATHER_N + i] = sum / wsum;
+    }
+  }
+  return out;
 }
 
 function updateWindVelocities() {
@@ -1432,6 +1474,7 @@ function applyWeatherHour() {
     return;
   }
   weather.now = now;
+  Cesium.Cartesian4.fromArray(now.mean, 0, weather.mean);
   weather.texture.copyFrom({ source: { width: WEATHER_N, height: WEATHER_N, arrayBufferView: now.bytes } });
   showWeatherStatus("");
   setWeatherActive(true);
