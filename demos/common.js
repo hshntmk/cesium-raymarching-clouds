@@ -75,8 +75,10 @@ export function createCloudNoiseComponents(seed = 20261202) {
   const perlin = makePerlin(rand);
   const w4 = makeWorley(4, rand), w8 = makeWorley(8, rand), w16 = makeWorley(16, rand);
   const w6 = makeWorley(6, rand), w12 = makeWorley(12, rand), w24 = makeWorley(24, rand), w48 = makeWorley(48, rand);
+  // 格子の点では値が 0 になるので、細かい段ごとに位置をずらして格子が重ならないようにする
   const perlinFbm = (u, v, w) =>
-    clamp01((perlin(u, v, w, 4) + 0.5 * perlin(u, v, w, 8) + 0.25 * perlin(u, v, w, 16)) / 1.75 * 1.4 + 0.5);
+    clamp01((perlin(u, v, w, 4) + 0.5 * perlin(u + 0.311, v + 0.547, w + 0.173, 8)
+      + 0.25 * perlin(u + 0.677, v + 0.229, w + 0.851, 16)) / 1.75 * 1.4 + 0.5);
   const worleyFbm = (u, v, w) => w4(u, v, w) * 0.625 + w8(u, v, w) * 0.25 + w16(u, v, w) * 0.125;
   const perlinWorley = (u, v, w) => {
     const pf = perlinFbm(u, v, w), wf = worleyFbm(u, v, w);
@@ -526,6 +528,17 @@ uniform float useDetail;
 
 const float CIRRUS_DEPTH = 0.3;  // 巻雲の濃さ（真上を見たときの光学的厚さの最大値）
 
+// 雲の形のノイズ。1 枚だけだと周期ごとに同じ形が並ぶので、向きと大きさを変えた 2 枚目を重ねる。
+// 2 枚の周期がそろわないので、同じ形が繰り返さなくなる
+vec3 shapeNoise(vec3 q) {
+  vec3 a = noise3(q);
+  vec3 b = noise3(vec3(mat2(0.8, 0.6, -0.6, 0.8) * q.xy * 0.73, q.z * 0.81) + vec3(0.31, 0.17, 0.57));
+  vec3 s = (a + b) * 0.5;
+  // 平均すると濃淡の幅が狭まるので、元の幅に戻す（0.6 は r の平均）
+  s.r = clamp((s.r - 0.6) * 1.41 + 0.6, 0.0, 1.0);
+  return s;
+}
+
 float heightFraction(float alt) {
   return clamp((alt - cloudBottom) / (cloudTop - cloudBottom), 0.0, 1.0);
 }
@@ -549,14 +562,15 @@ float lowDensity(vec3 p, bool detail) {
     ? smoothstep(0.0, 0.08, h) * (1.0 - smoothstep(mix(0.12, 0.45, type), mix(0.3, 1.0, type), h))
     : 1.0;
 
-  vec3 s = noise3(pw / 11000.0);
+  vec3 s = shapeNoise(pw / 11000.0);
   float lowF = s.g * 0.7 + s.b * 0.3;
   float base = remap(s.r, -(1.0 - lowF), 1.0, 0.0, 1.0) * profile;
   if (useCoverageRemap > 0.5) base = remap(base, 1.0 - cov, 1.0, 0.0, 1.0) * cov;
   if (base <= 0.0) return 0.0;
 
   if (detail && useDetail > 0.5) {
-    vec3 d = noise3(pw / 1400.0 + vec3(0.0, 0.0, windOffset.x / 40000.0));
+    // 細部のノイズは 1.4 km ごとに繰り返すので、雲の形で位置をずらして規則的な並びを崩す
+    vec3 d = noise3(pw / 1400.0 + vec3(s.g, s.b, windOffset.x / 40000.0) * vec3(0.8, 0.8, 1.0));
     float hf = d.g * 0.6 + d.b * 0.4;
     float mod_ = mix(1.0 - hf, hf, clamp(h * 6.0, 0.0, 1.0));
     base = remap(base, mod_ * 0.35, 1.0, 0.0, 1.0);
@@ -575,13 +589,13 @@ float midDensity(vec3 p, bool detail) {
   float cov = clamp(midCoverage * mix(0.5, 1.5, weather), 0.0, 1.0);
   float profile = smoothstep(0.0, 0.2, h) * (1.0 - smoothstep(0.35, 1.0, h));
 
-  vec3 s = noise3(pw / vec3(4500.0, 4500.0, 3000.0) + vec3(0.5, 0.5, 0.0));
+  vec3 s = shapeNoise(pw / vec3(4500.0, 4500.0, 3000.0) + vec3(0.5, 0.5, 0.0));
   float base = remap(s.r, -(1.0 - s.g), 1.0, 0.0, 1.0) * profile;
   base = remap(base, 1.0 - cov, 1.0, 0.0, 1.0) * cov;
   if (base <= 0.0) return 0.0;
 
   if (detail) {
-    vec3 d = noise3(pw / 700.0);
+    vec3 d = noise3(pw / 700.0 + vec3(s.g, s.b, 0.0) * 0.8);
     base = remap(base, (d.g * 0.6 + d.b * 0.4) * 0.4, 1.0, 0.0, 1.0);
   }
   return max(base, 0.0) * densityScale * 0.7;
@@ -593,14 +607,18 @@ float cloudDensity(vec3 p, bool detail) {
 }
 
 // 上層の巻雲。高度 highAlt の面上の濃さ [0,1]。
-// 風の向き（東西）に引き伸ばしたノイズを、別のノイズでゆがめて筋にする
+// 風の向き（東西）に引き伸ばしたノイズで、ほぼまっすぐな筋にする
 float cirrusDensity(vec3 p) {
   if (highCoverage <= 0.0) return 0.0;
   vec3 pw = p + windOffset * 2.5;
-  float warp = noise3(vec3(pw.xy / 30000.0, 0.15)).r;
-  float shape = noise3(vec3(pw.x / 80000.0, pw.y / 12000.0 + warp * 0.3, 0.52)).r;
-  vec3 f = noise3(vec3(pw.x / 30000.0, pw.y / 2500.0 + warp * 0.8, 0.27));
-  float fibers = remap(f.g * 0.7 + f.b * 0.3, 0.3, 1.0, 0.0, 1.0);
+  float warp = noise3(vec3(pw.xy / 40000.0, 0.15)).r;  // 筋をわずかに曲げる
+  float shape = noise3(vec3(pw.x / 80000.0, pw.y / 12000.0 + warp * 0.08, 0.52)).r;
+  // 筋の並びも周期の違う 2 枚を重ねて、同じ間隔で繰り返さないようにする
+  vec3 f1 = noise3(vec3(pw.x / 45000.0, pw.y / 2500.0 + warp * 0.12, 0.27));
+  vec3 f2 = noise3(vec3(pw.x / 60000.0, pw.y / 3700.0 + warp * 0.1, 0.71));
+  float f = (f1.g * 0.7 + f1.b * 0.3 + f2.g * 0.7 + f2.b * 0.3) * 0.5;
+  f = (f - 0.476) * 1.41 + 0.476;  // 平均で狭まった濃淡の幅を戻す
+  float fibers = remap(f, 0.3, 1.0, 0.0, 1.0);
   float base = remap(shape, 1.0 - highCoverage, 1.0, 0.0, 1.0);
   return clamp(base * fibers * 1.6, 0.0, 1.0);
 }
